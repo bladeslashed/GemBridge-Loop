@@ -15,6 +15,14 @@ async function getActiveTab() {
   return tabs[0] || null;
 }
 
+function escapeHtml(s) {
+  return String(s ?? "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;");
+}
+
 function setActionMsg(text) {
   const el = document.getElementById("actionMsg");
   if (el) el.textContent = text || "";
@@ -73,13 +81,13 @@ async function refresh() {
       const iter = d.max_iterations ? `${d.iteration}/${d.max_iterations}` : `${d.iteration} (open)`;
       const extra =
         status === "SLEEPING" && d.sleep_until
-          ? `<div class="muted">Sleeping until ${d.sleep_until}</div>`
+          ? `<div class="muted">Sleeping until ${escapeHtml(d.sleep_until)}</div>`
           : status === "BUSY" && d.locked_until
-            ? `<div class="muted">Busy until ${d.locked_until}</div>`
+            ? `<div class="muted">Busy until ${escapeHtml(d.locked_until)}</div>`
             : "";
       loopInfo.innerHTML = `
-        <div><b>${d.title || d.loop_id}</b></div>
-        <div class="muted">Status: <b>${status}</b> · Mode: ${d.mode} · Iter: ${iter}</div>
+        <div><b>${escapeHtml(d.title || d.loop_id)}</b></div>
+        <div class="muted">Status: <b>${escapeHtml(status)}</b> · Mode: ${escapeHtml(d.mode)} · Iter: ${escapeHtml(iter)}</div>
         ${extra}
       `;
     }

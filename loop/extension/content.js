@@ -95,7 +95,7 @@
     return txt.length > 0;
   }
 
-  function injectAndSend(text) {
+  async function injectAndSend(text) {
     const composer = findComposer();
     if (!composer) return false;
     composer.focus();
@@ -117,16 +117,16 @@
       }
     }
 
-    setTimeout(() => {
-      const btn = findSendButton();
-      if (btn) {
-        btn.click();
-      } else {
-        composer.dispatchEvent(
-          new KeyboardEvent("keydown", { key: "Enter", code: "Enter", keyCode: 13, bubbles: true })
-        );
-      }
-    }, 350);
+    await new Promise((r) => setTimeout(r, 350));
+    const btn = findSendButton();
+    if (btn) {
+      btn.click();
+    } else {
+      composer.dispatchEvent(
+        new KeyboardEvent("keydown", { key: "Enter", code: "Enter", keyCode: 13, bubbles: true })
+      );
+    }
+    await new Promise((r) => setTimeout(r, 100));
     return true;
   }
 
@@ -215,6 +215,7 @@
   }
 
   async function tryCompleteAutoAttach() {
+    if (!chrome.runtime?.id) return;
     if (pendingAutoAttachUntil <= Date.now()) return;
     const currentPath = window.location.pathname;
     if (!isRealChatPath(currentPath)) return;
@@ -222,13 +223,15 @@
     if (!enabled || pinnedPath !== currentPath) {
       enabled = true;
       pinnedPath = currentPath;
-      await chrome.storage.local.set({ enabled: true, pinnedPath: currentPath });
-      showToast("Auto-attached to this chat");
+      try {
+        await chrome.storage.local.set({ enabled: true, pinnedPath: currentPath });
+        showToast("Auto-attached to this chat");
+      } catch {}
     }
   }
 
   function armAutoAttachIfTriggered() {
-    if (sending) return;
+    if (!chrome.runtime?.id || sending) return;
     const composer = findComposer();
     if (!composer || !composerMentionsSkill(composer)) return;
     pendingAutoAttachUntil = Date.now() + AUTO_ATTACH_WINDOW_MS;
@@ -286,7 +289,7 @@
           return { ok: false, reason: "Bridge offline (run start-bridge.bat)" };
         }
         if (resp.data && resp.data.should_send && resp.data.prompt) {
-          const ok = injectAndSend(resp.data.prompt);
+          const ok = await injectAndSend(resp.data.prompt);
           if (ok) {
             lastSendAt = Date.now();
             idleSince = 0;
@@ -304,7 +307,8 @@
   }
 
   chrome.storage.onChanged.addListener(() => {
-    loadConfig();
+    if (!chrome.runtime?.id) return;
+    loadConfig().catch(() => {});
   });
 
   chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
