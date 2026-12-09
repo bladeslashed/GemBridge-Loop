@@ -1,6 +1,10 @@
 function bridgeRequest(path, method = "GET", body = null) {
   return new Promise((resolve) => {
     chrome.runtime.sendMessage({ type: "BRIDGE_REQUEST", path, method, body }, (resp) => {
+      if (chrome.runtime.lastError) {
+        resolve({ ok: false, offline: true, error: chrome.runtime.lastError.message });
+        return;
+      }
       resolve(resp || { ok: false, offline: true });
     });
   });
@@ -84,7 +88,7 @@ async function refresh() {
   const enabled = Boolean(cfg.enabled);
   const pinnedPath = String(cfg.pinnedPath || "");
   if (enabled) {
-    pinInfo.textContent = `Auto-continue: ON (${pinnedPath || "any Gemini tab"})`;
+    pinInfo.textContent = `Auto-continue: ON (${pinnedPath || "no chat pinned"})`;
     toggleBtn.textContent = "Pause Auto-Continue";
     toggleBtn.className = "secondary";
   } else {
