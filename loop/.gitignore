@@ -1,0 +1,19 @@
+# Runtime databases & scratch files
+*.db
+*.db-wal
+*.db-shm
+smoke_test.txt
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+
+# Rust build artifacts & binaries
+/loop-viewer/target/
+*.exe
+
+# Local secrets & environment files
+.env
+.env.*
+config.json

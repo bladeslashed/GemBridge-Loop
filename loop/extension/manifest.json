@@ -1,0 +1,25 @@
+{
+  "manifest_version": 3,
+  "name": "GemBridge Loop Driver",
+  "version": "0.1.0",
+  "description": "Automatically continues active gembridge-loop sessions directly in your open Gemini Web tab.",
+  "permissions": ["storage", "activeTab", "scripting"],
+  "host_permissions": [
+    "https://gemini.google.com/*",
+    "http://127.0.0.1:8799/*"
+  ],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "content_scripts": [
+    {
+      "matches": ["https://gemini.google.com/*"],
+      "js": ["content.js"],
+      "run_at": "document_idle"
+    }
+  ],
+  "action": {
+    "default_popup": "popup.html",
+    "default_title": "GemBridge Loop Driver"
+  }
+}

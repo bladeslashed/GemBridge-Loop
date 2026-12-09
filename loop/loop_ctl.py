@@ -1,0 +1,87 @@
+#!/usr/bin/env python3
+"""
+Local CLI for inspecting, starting, and stopping gembridge-loop sessions from your terminal.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+
+from loop_store import LoopStore
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Control gembridge-loop sessions locally.")
+    sub = parser.add_subparsers(dest="cmd", required=True)
+
+    p_list = sub.add_parser("list", help="List recent loops")
+    p_list.add_argument("--status", choices=["ACTIVE", "DONE", "STOPPED", "MAX_ITERATIONS"])
+    p_list.add_argument("--limit", type=int, default=20)
+
+    p_status = sub.add_parser("status", help="Show active loop or a specific loop_id")
+    p_status.add_argument("loop_id", nargs="?")
+
+    p_stop = sub.add_parser("stop", help="Stop a specific loop (or latest active loop)")
+    p_stop.add_argument("loop_id", nargs="?")
+    p_stop.add_argument("--reason", default="Stopped locally via CLI")
+
+    p_stop_all = sub.add_parser("stop-all", help="Stop all active loops")
+    p_stop_all.add_argument("--reason", default="Stopped all loops via CLI")
+
+    p_goal = sub.add_parser("start-goal", help="Start a goal-based loop")
+    p_goal.add_argument("--title", default="")
+    p_goal.add_argument("--goal", required=True)
+    p_goal.add_argument("--instructions", default="")
+    p_goal.add_argument("--criteria", action="append", default=[])
+    p_goal.add_argument("--verify", default="")
+    p_goal.add_argument("--cwd", default="")
+    p_goal.add_argument("--max-iterations", type=int, default=20)
+
+    p_open = sub.add_parser("start-open", help="Start a goal-less loop that just keeps looping")
+    p_open.add_argument("--title", default="Open Loop")
+    p_open.add_argument("--instructions", default="")
+    p_open.add_argument("--verify", default="")
+    p_open.add_argument("--cwd", default="")
+    p_open.add_argument("--max-iterations", type=int, default=0, help="0 = unlimited")
+
+    args = parser.parse_args()
+    store = LoopStore()
+
+    if args.cmd == "list":
+        res = store.list_loops(status=args.status, limit=args.limit)
+    elif args.cmd == "status":
+        res = store.get_status(loop_id=args.loop_id)
+    elif args.cmd == "stop":
+        res = store.stop_loop(loop_id=args.loop_id, reason=args.reason)
+    elif args.cmd == "stop-all":
+        res = store.stop_all(reason=args.reason)
+    elif args.cmd == "start-goal":
+        res = store.start_loop(
+            mode="goal",
+            title=args.title,
+            goal=args.goal,
+            instructions=args.instructions,
+            criteria=args.criteria,
+            verify_cmd=args.verify,
+            cwd=args.cwd,
+            max_iterations=args.max_iterations,
+        )
+    elif args.cmd == "start-open":
+        res = store.start_loop(
+            mode="open",
+            title=args.title,
+            instructions=args.instructions,
+            verify_cmd=args.verify,
+            cwd=args.cwd,
+            max_iterations=args.max_iterations,
+        )
+    else:
+        sys.exit(1)
+
+    print(json.dumps(res, ensure_ascii=False, indent=2))
+
+
+if __name__ == "__main__":
+    main()
