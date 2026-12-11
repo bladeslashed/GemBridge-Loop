@@ -4,6 +4,13 @@ const ACTIVE_COLOR = "#0ea5e9"; // Vivid Cyan-Blue for GemBridge
 
 let pollInFlight = false;
 let lastIconKey = "";
+let bindingQueue = Promise.resolve();
+
+function runBindingOp(fn) {
+  const next = bindingQueue.then(fn, fn);
+  bindingQueue = next.catch(() => {});
+  return next;
+}
 
 async function fetchBridge(path, method = "GET", body = null) {
   const payload = body ? JSON.stringify(body) : undefined;
@@ -275,7 +282,66 @@ chrome.alarms.onAlarm.addListener((alarm) => {
 });
 
 chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
-  if (!msg || msg.type !== "BRIDGE_REQUEST") return false;
+  if (!msg) return false;
+  if (msg.type === "UPDATE_BINDING") {
+    const targetPath = String(msg.chatPath || "");
+    if (!targetPath) {
+      sendResponse({ ok: false });
+      return false;
+    }
+    runBindingOp(async () => {
+      const bindings = await getBindings();
+      if (msg.patch === null) {
+        delete bindings[targetPath];
+      } else {
+        bindings[targetPath] = { ...(bindings[targetPath] || {}), ...(msg.patch || {}) };
+      }
+      await chrome.storage.local.set({ bindings });
+      return { ok: true, bindings };
+    }).then((res) => sendResponse(res));
+    return true;
+  }
+  if (msg.type === "CLAIM_LOOP") {
+    const targetPath = String(msg.chatPath || "");
+    const force = Boolean(msg.force);
+    runBindingOp(async () => {
+      const bindings = await getBindings();
+      const existing = targetPath ? bindings[targetPath] : null;
+      if (existing && existing.enabled && existing.loopId) {
+        return { ok: true, loopId: existing.loopId, title: existing.title || "", newlyBound: false };
+      }
+      const loopsResp = await fetchBridge("/loops", "GET");
+      if (!loopsResp.ok || loopsResp.offline) {
+        return { ok: false, offline: true, loopId: "" };
+      }
+      const loops = Array.isArray(loopsResp.data?.loops) ? loopsResp.data.loops : [];
+      if (loops.length === 0) return { ok: true, loopId: "" };
+
+      const claimedByOthers = new Set(
+        Object.entries(bindings)
+          .filter(([p, b]) => p !== targetPath && b && b.enabled && b.loopId)
+          .map(([, b]) => String(b.loopId).trim())
+      );
+      const unclaimed =
+        loops.find((l) => l.status === "ACTIVE" && !claimedByOthers.has(l.loop_id)) ||
+        loops.find((l) => !claimedByOthers.has(l.loop_id));
+      if (unclaimed) {
+        if (targetPath && bindings[targetPath]?.enabled) {
+          bindings[targetPath] = {
+            ...bindings[targetPath],
+            loopId: unclaimed.loop_id,
+            title: unclaimed.title || ""
+          };
+          await chrome.storage.local.set({ bindings });
+          return { ok: true, loopId: unclaimed.loop_id, title: unclaimed.title || "", newlyBound: true };
+        }
+        return { ok: true, loopId: unclaimed.loop_id, title: unclaimed.title || "", newlyBound: false };
+      }
+      return { ok: true, loopId: force ? loops[0].loop_id : "", title: force ? loops[0].title || "" : "", newlyBound: false };
+    }).then((res) => sendResponse(res));
+    return true;
+  }
+  if (msg.type !== "BRIDGE_REQUEST") return false;
   ensureAlarm();
 
   const path = String(msg.path || "/loops");

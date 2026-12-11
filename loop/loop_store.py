@@ -542,11 +542,38 @@ class LoopStore:
 
                 lease_sec = max(0, min(int(claim_lease_sec or 0), 3600))
                 if lease_sec > 0:
+                    now_ts = _utc_now()
                     new_lock = _utc_after(lease_sec)
-                    conn.execute(
-                        "UPDATE loops SET locked_until = ?, sleep_until = '' WHERE id = ?",
-                        (new_lock, row["id"]),
+                    cur = conn.execute(
+                        """
+                        UPDATE loops
+                        SET locked_until = ?, sleep_until = ''
+                        WHERE id = ?
+                          AND status = 'ACTIVE'
+                          AND (locked_until = '' OR locked_until <= ?)
+                          AND (sleep_until = '' OR sleep_until <= ?)
+                        """,
+                        (new_lock, row["id"], now_ts, now_ts),
                     )
+                    if cur.rowcount == 0:
+                        fresh = conn.execute("SELECT locked_until, sleep_until FROM loops WHERE id = ?", (row["id"],)).fetchone()
+                        if fresh and _is_future(fresh["sleep_until"]):
+                            data["status"] = "SLEEPING"
+                            data["sleep_until"] = fresh["sleep_until"]
+                            data["loop_status"] = "ACTIVE"
+                            data["directive"] = (
+                                f"Loop '{row['id']}' is sleeping until {fresh['sleep_until']}. "
+                                "Do nothing and end your turn cleanly."
+                            )
+                            return data
+                        data["status"] = "BUSY"
+                        data["locked_until"] = fresh["locked_until"] if fresh else locked_until
+                        data["loop_status"] = "ACTIVE"
+                        data["directive"] = (
+                            f"Loop '{row['id']}' is currently leased by another active run until {data['locked_until']}. "
+                            "Do nothing and end your turn cleanly to avoid overlapping edits."
+                        )
+                        return data
                     data["locked_until"] = new_lock
                     data["sleep_until"] = ""
 

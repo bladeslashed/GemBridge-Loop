@@ -258,10 +258,38 @@ def test_bridge_multi_loop_endpoints() -> None:
             srv.server_close()
 
 
+def test_atomic_lease_and_null_mcp_args() -> None:
+    import concurrent.futures
+    from server import _handle_tool_call
+
+    with tempfile.TemporaryDirectory() as tmp:
+        store = LoopStore(Path(tmp) / "race.db")
+        lid = store.start_loop(mode="open", title="Concurrent Lease", cwd=tmp)["loop_id"]
+
+        # 6 concurrent callers trying to claim a 600s lease: strictly 1 must win, 5 must see BUSY
+        with concurrent.futures.ThreadPoolExecutor(max_workers=6) as ex:
+            results = list(ex.map(lambda _: store.get_status(loop_id=lid, claim_lease_sec=600)["status"], range(6)))
+        assert results.count("ACTIVE") == 1, f"Expected exactly 1 lease winner, got {results}"
+        assert results.count("BUSY") == 5, f"Expected 5 BUSY callers, got {results}"
+
+        # Explicit JSON null values in MCP tool args must not raise TypeError
+        res_cp = _handle_tool_call(
+            store,
+            "checkpoint",
+            {"loop_id": lid, "summary": "null-safe", "sleep_minutes": None, "run_verify": None},
+        )
+        assert res_cp["isError"] is False
+        res_st = _handle_tool_call(store, "status", {"loop_id": lid, "claim_lease_sec": None})
+        assert res_st["isError"] is False
+        res_ls = _handle_tool_call(store, "list", {"limit": None})
+        assert res_ls["isError"] is False
+
+
 if __name__ == "__main__":
     test_goal_mode_and_resume()
     test_open_mode_unlimited_and_stop()
     test_lease_lock_and_sleep()
     test_mcp_stdio_protocol()
     test_bridge_multi_loop_endpoints()
+    test_atomic_lease_and_null_mcp_args()
     print("ALL TESTS PASSED")

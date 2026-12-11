@@ -123,11 +123,16 @@ class BridgeHandler(BaseHTTPRequestHandler):
     def do_POST(self) -> None:
         parsed = urlsplit(self.path)
         route = parsed.path
-        length = int(self.headers.get("Content-Length") or 0)
+        try:
+            length = max(0, int(self.headers.get("Content-Length") or 0))
+        except ValueError:
+            length = 0
         body: dict[str, Any] = {}
         if length > 0:
             try:
                 body = json.loads(self.rfile.read(min(length, 65536)).decode("utf-8"))
+                if not isinstance(body, dict):
+                    body = {}
             except Exception:
                 body = {}
 
@@ -187,6 +192,11 @@ class BridgeHandler(BaseHTTPRequestHandler):
         self._send_json(404, {"ok": False, "error": "Not found"})
 
 
+class ReuseThreadingHTTPServer(ThreadingHTTPServer):
+    allow_reuse_address = True
+    daemon_threads = True
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Run loopback HTTP bridge for gembridge-loop extension.")
     parser.add_argument("--port", type=int, default=DEFAULT_PORT)
@@ -198,7 +208,7 @@ def main() -> None:
         pass
 
     BoundHandler.store = store
-    server = ThreadingHTTPServer(("127.0.0.1", args.port), BoundHandler)
+    server = ReuseThreadingHTTPServer(("127.0.0.1", args.port), BoundHandler)
     print(f"[gembridge-loop] Bridge listening on http://127.0.0.1:{args.port} (DB: {store.db_path})", flush=True)
     try:
         server.serve_forever()

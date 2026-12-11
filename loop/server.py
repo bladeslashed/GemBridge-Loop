@@ -249,49 +249,59 @@ def _error_response(req_id: Any, code: int, message: str) -> dict[str, Any]:
     return {"jsonrpc": "2.0", "id": req_id, "error": {"code": code, "message": message}}
 
 
+def _int_arg(args: dict[str, Any], key: str, default: int) -> int:
+    val = args.get(key)
+    return default if val is None else int(val)
+
+
+def _bool_arg(args: dict[str, Any], key: str, default: bool) -> bool:
+    val = args.get(key)
+    return default if val is None else bool(val)
+
+
 def _handle_tool_call(store: LoopStore, name: str, args: dict[str, Any]) -> dict[str, Any]:
     try:
         if name == "start":
             data = store.start_loop(
-                mode=args.get("mode", "goal"),
-                title=args.get("title", ""),
-                goal=args.get("goal", ""),
-                instructions=args.get("instructions", ""),
+                mode=args.get("mode") or "goal",
+                title=args.get("title") or "",
+                goal=args.get("goal") or "",
+                instructions=args.get("instructions") or "",
                 criteria=args.get("criteria"),
-                verify_cmd=args.get("verify_cmd", ""),
-                verify_timeout_sec=int(args.get("verify_timeout_sec", 60)),
-                cwd=args.get("cwd", ""),
+                verify_cmd=args.get("verify_cmd") or "",
+                verify_timeout_sec=_int_arg(args, "verify_timeout_sec", 60),
+                cwd=args.get("cwd") or "",
                 max_iterations=args.get("max_iterations"),
-                scratchpad=args.get("scratchpad", ""),
+                scratchpad=args.get("scratchpad") or "",
             )
         elif name == "checkpoint":
             data = store.checkpoint_loop(
                 loop_id=args.get("loop_id"),
-                summary=args.get("summary", ""),
+                summary=args.get("summary") or "",
                 completed_criteria=args.get("completed_criteria"),
-                next_step=args.get("next_step", ""),
+                next_step=args.get("next_step") or "",
                 scratchpad=args.get("scratchpad"),
-                run_verify=bool(args.get("run_verify", True)),
-                mark_goal_done=bool(args.get("mark_goal_done", False)),
-                sleep_minutes=int(args.get("sleep_minutes", 0)),
+                run_verify=_bool_arg(args, "run_verify", True),
+                mark_goal_done=_bool_arg(args, "mark_goal_done", False),
+                sleep_minutes=_int_arg(args, "sleep_minutes", 0),
             )
         elif name == "status":
             data = store.get_status(
                 loop_id=args.get("loop_id"),
-                claim_lease_sec=int(args.get("claim_lease_sec", 600)),
+                claim_lease_sec=_int_arg(args, "claim_lease_sec", 600),
             )
         elif name == "stop":
-            if args.get("stop_all"):
-                data = store.stop_all(reason=args.get("reason", "Stopped by user"))
+            if _bool_arg(args, "stop_all", False):
+                data = store.stop_all(reason=args.get("reason") or "Stopped by user")
             else:
                 data = store.stop_loop(
                     loop_id=args.get("loop_id"),
-                    reason=args.get("reason", "Stopped by user"),
+                    reason=args.get("reason") or "Stopped by user",
                 )
         elif name == "list":
             data = store.list_loops(
                 status=args.get("status"),
-                limit=int(args.get("limit", 20)),
+                limit=_int_arg(args, "limit", 20),
             )
         else:
             return {

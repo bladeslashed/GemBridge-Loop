@@ -145,8 +145,12 @@
       }
     }
 
-    await new Promise((r) => setTimeout(r, 350));
-    const btn = findSendButton();
+    let btn = null;
+    for (let i = 0; i < 5; i++) {
+      await new Promise((r) => setTimeout(r, 200));
+      btn = findSendButton();
+      if (btn) break;
+    }
     if (btn) {
       btn.click();
     } else {
@@ -207,6 +211,12 @@
   }
 
   async function saveBindingForPath(targetPath, patch) {
+    const resp = await sendRuntimeMessageOnce({ type: "UPDATE_BINDING", chatPath: targetPath, patch });
+    if (resp && resp.ok && resp.bindings) {
+      bindings = resp.bindings;
+      return;
+    }
+    // Fallback if service worker was temporarily unreachable
     const fresh = await chrome.storage.local.get(["bindings"]);
     const next = fresh.bindings && typeof fresh.bindings === "object" ? { ...fresh.bindings } : {};
     if (patch === null) {
@@ -317,40 +327,26 @@
     return bindings[window.location.pathname] || null;
   }
 
-  async function resolveLoopIdForThisChat(force) {
-    const currentPath = window.location.pathname;
-    const binding = getThisBinding();
+  async function resolveLoopIdForThisChat(force, targetPath = window.location.pathname) {
+    const binding = bindings[targetPath] || null;
     if (binding && binding.loopId) {
       return binding.loopId;
     }
 
-    // Try to claim the newest ACTIVE loop not already bound to another enabled chat
-    const loopsResp = await bridgeRequest("/loops", "GET");
-    if (!loopsResp.ok || loopsResp.offline) return "";
-    const loops = Array.isArray(loopsResp.data?.loops) ? loopsResp.data.loops : [];
-    if (loops.length === 0) return "";
-
-    // Reload bindings right before claiming to reduce cross-tab race
-    await loadConfig();
-    const claimedByOthers = new Set(
-      Object.entries(bindings)
-        .filter(([p, b]) => p !== currentPath && b && b.enabled && b.loopId)
-        .map(([, b]) => String(b.loopId).trim())
-    );
-    const unclaimed =
-      loops.find((l) => l.status === "ACTIVE" && !claimedByOthers.has(l.loop_id)) ||
-      loops.find((l) => !claimedByOthers.has(l.loop_id));
-    if (unclaimed) {
-      if (bindings[currentPath]?.enabled) {
-        await saveThisBinding({
-          loopId: unclaimed.loop_id,
-          title: unclaimed.title || ""
-        });
-        showToast(`Bound to ${unclaimed.title || unclaimed.loop_id}`);
+    // Serialized through background service worker so two tabs can never claim the same loop
+    const resp = await sendRuntimeMessageOnce({
+      type: "CLAIM_LOOP",
+      chatPath: targetPath,
+      force: Boolean(force)
+    });
+    if (resp && resp.ok && resp.loopId) {
+      if (resp.newlyBound) {
+        await loadConfig();
+        showToast(`Bound to ${resp.title || resp.loopId}`);
       }
-      return unclaimed.loop_id;
+      return resp.loopId;
     }
-    return force ? loops[0].loop_id : "";
+    return "";
   }
 
   async function tick(force = false, fromAlarm = false, overrideLoopId = "") {
@@ -407,7 +403,7 @@
       if (!force && composerHasDraft(composer)) return { ok: false, reason: "Draft text in composer" };
 
       const cleanOverride = String(overrideLoopId || "").trim();
-      const targetLoopId = cleanOverride || (await resolveLoopIdForThisChat(force));
+      const targetLoopId = cleanOverride || (await resolveLoopIdForThisChat(force, tickPath));
       if (!targetLoopId && !force) {
         return { ok: false, reason: "Waiting for an unclaimed active loop" };
       }
