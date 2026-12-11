@@ -11,8 +11,8 @@
   const SKILL_CHIP_RE = /^@?gembridge-loop$/i;
   const TOAST_LABEL = "GemBridge Loop";
 
-  let enabled = false;
-  let pinnedPath = "";
+  let bindings = {};
+  let continuePrompt = "";
   let wasGenerating = false;
   let idleSince = 0;
   let lastSendAt = 0;
@@ -20,6 +20,34 @@
   let tickRunning = false;
   let pendingAutoAttachUntil = 0;
   let pollTimerId = null;
+  let keepAlivePort = null;
+  let keepAliveTimerId = null;
+
+  function startKeepAlivePort() {
+    if (!chrome.runtime?.id) return;
+    try {
+      keepAlivePort = chrome.runtime.connect({ name: "loop-keepalive" });
+      if (keepAliveTimerId) clearInterval(keepAliveTimerId);
+      keepAliveTimerId = setInterval(() => {
+        if (!chrome.runtime?.id || !keepAlivePort) {
+          if (keepAliveTimerId) clearInterval(keepAliveTimerId);
+          return;
+        }
+        try {
+          keepAlivePort.postMessage({ type: "PING" });
+        } catch {
+          if (keepAliveTimerId) clearInterval(keepAliveTimerId);
+        }
+      }, 20000);
+      keepAlivePort.onDisconnect.addListener(() => {
+        keepAlivePort = null;
+        if (keepAliveTimerId) clearInterval(keepAliveTimerId);
+        if (chrome.runtime?.id) {
+          setTimeout(startKeepAlivePort, 2000);
+        }
+      });
+    } catch {}
+  }
 
   function isVisible(el) {
     if (!el || !(el instanceof HTMLElement)) return false;
@@ -104,7 +132,6 @@
       composer.value = text;
       composer.dispatchEvent(new Event("input", { bubbles: true }));
     } else {
-      // Clear and insert via execCommand so Angular/Quill updates its model
       const sel = window.getSelection();
       const range = document.createRange();
       range.selectNodeContents(composer);
@@ -161,9 +188,36 @@
   }
 
   async function loadConfig() {
-    const data = await chrome.storage.local.get(["enabled", "pinnedPath"]);
-    enabled = Boolean(data.enabled);
-    pinnedPath = String(data.pinnedPath || "");
+    const data = await chrome.storage.local.get(["bindings", "enabled", "pinnedPath", "continuePrompt"]);
+    let b = data.bindings && typeof data.bindings === "object" ? { ...data.bindings } : {};
+    if (Object.keys(b).length === 0 && data.enabled && data.pinnedPath) {
+      b[String(data.pinnedPath)] = {
+        loopId: "",
+        enabled: true,
+        title: "",
+        createdAt: Date.now()
+      };
+      try {
+        await chrome.storage.local.set({ bindings: b, enabled: false, pinnedPath: "" });
+      } catch {}
+    }
+    bindings = b;
+    continuePrompt = String(data.continuePrompt || "").trim();
+  }
+
+  async function saveThisBinding(patch) {
+    const currentPath = window.location.pathname;
+    const fresh = await chrome.storage.local.get(["bindings"]);
+    const next = fresh.bindings && typeof fresh.bindings === "object" ? { ...fresh.bindings } : {};
+    if (patch === null) {
+      delete next[currentPath];
+    } else {
+      next[currentPath] = { ...(next[currentPath] || {}), ...patch };
+    }
+    bindings = next;
+    try {
+      await chrome.storage.local.set({ bindings: next });
+    } catch {}
   }
 
   function isRealChatPath(p) {
@@ -220,13 +274,17 @@
     const currentPath = window.location.pathname;
     if (!isRealChatPath(currentPath)) return;
     pendingAutoAttachUntil = 0;
-    if (!enabled || pinnedPath !== currentPath) {
-      enabled = true;
-      pinnedPath = currentPath;
-      try {
-        await chrome.storage.local.set({ enabled: true, pinnedPath: currentPath });
-        showToast("Auto-attached to this chat");
-      } catch {}
+
+    await loadConfig();
+    const existing = bindings[currentPath];
+    if (!existing || !existing.enabled) {
+      await saveThisBinding({
+        loopId: existing?.loopId || "",
+        enabled: true,
+        title: existing?.title || "",
+        createdAt: existing?.createdAt || Date.now()
+      });
+      showToast("Auto-attached to this chat");
     }
   }
 
@@ -238,9 +296,42 @@
     tryCompleteAutoAttach();
   }
 
-  function isThisChatPinned() {
-    if (!enabled || !pinnedPath) return false;
-    return window.location.pathname === pinnedPath;
+  function getThisBinding() {
+    return bindings[window.location.pathname] || null;
+  }
+
+  async function resolveLoopIdForThisChat(force) {
+    const currentPath = window.location.pathname;
+    const binding = getThisBinding();
+    if (binding && binding.loopId) {
+      return binding.loopId;
+    }
+
+    // Try to claim the newest ACTIVE loop not already bound to another enabled chat
+    const loopsResp = await bridgeRequest("/loops", "GET");
+    if (!loopsResp.ok || loopsResp.offline) return "";
+    const loops = Array.isArray(loopsResp.data?.loops) ? loopsResp.data.loops : [];
+    if (loops.length === 0) return "";
+
+    // Reload bindings right before claiming to reduce cross-tab race
+    await loadConfig();
+    const claimedByOthers = new Set(
+      Object.entries(bindings)
+        .filter(([p, b]) => p !== currentPath && b && b.enabled && b.loopId)
+        .map(([, b]) => String(b.loopId).trim())
+    );
+    const unclaimed = loops.find((l) => !claimedByOthers.has(l.loop_id));
+    if (unclaimed) {
+      if (bindings[currentPath]?.enabled) {
+        await saveThisBinding({
+          loopId: unclaimed.loop_id,
+          title: unclaimed.title || ""
+        });
+        showToast(`Bound to ${unclaimed.title || unclaimed.loop_id}`);
+      }
+      return unclaimed.loop_id;
+    }
+    return force ? loops[0].loop_id : "";
   }
 
   async function tick(force = false, fromAlarm = false) {
@@ -253,7 +344,11 @@
     try {
       await tryCompleteAutoAttach();
       if (sending) return { ok: false, reason: "Already sending" };
-      if (!force && !isThisChatPinned()) return { ok: false, reason: "Not pinned" };
+
+      const binding = getThisBinding();
+      if (!force && (!binding || !binding.enabled)) {
+        return { ok: false, reason: "Not attached" };
+      }
 
       const gen = isGenerating();
       const now = Date.now();
@@ -282,22 +377,45 @@
       if (!composer) return { ok: false, reason: "Composer not found on page" };
       if (!force && composerHasDraft(composer)) return { ok: false, reason: "Draft text in composer" };
 
+      const targetLoopId = await resolveLoopIdForThisChat(force);
+      if (!targetLoopId && !force) {
+        return { ok: false, reason: "Waiting for an unclaimed active loop" };
+      }
+
       sending = true;
       try {
-        const resp = await bridgeRequest("/next", "POST", {});
+        const body = {};
+        if (targetLoopId) body.loop_id = targetLoopId;
+        if (continuePrompt) body.prompt = continuePrompt;
+
+        const resp = await bridgeRequest("/next", "POST", body);
         if (!resp.ok || resp.offline) {
           return { ok: false, reason: "Bridge offline (run start-bridge.bat)" };
         }
-        if (resp.data && resp.data.should_send && resp.data.prompt) {
-          const ok = await injectAndSend(resp.data.prompt);
+
+        const st = resp.data?.status || "IDLE";
+        if (
+          targetLoopId &&
+          binding &&
+          binding.enabled &&
+          (st === "DONE" || st === "STOPPED" || st === "MAX_ITERATIONS" || st === "IDLE")
+        ) {
+          await saveThisBinding(null);
+          showToast(`Loop ${targetLoopId} finished (${st})`);
+          return { ok: false, reason: `Loop ${targetLoopId} is ${st}` };
+        }
+
+        const promptText = resp.data?.prompt || "";
+        if (resp.data && resp.data.should_send && promptText) {
+          const ok = await injectAndSend(promptText);
           if (ok) {
             lastSendAt = Date.now();
             idleSince = 0;
-            return { ok: true, reason: "Sent continuation prompt" };
+            return { ok: true, reason: `Sent continuation for ${resp.data.loop_id || "active loop"}` };
           }
           return { ok: false, reason: "Failed to inject prompt" };
         }
-        return { ok: false, reason: `Loop status is ${resp.data?.status || "IDLE"}` };
+        return { ok: false, reason: `Loop status is ${st}` };
       } finally {
         sending = false;
       }
@@ -313,7 +431,9 @@
 
   chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
     if (msg && msg.type === "SEND_NOW") {
-      tick(true, false).then((res) => sendResponse(res));
+      loadConfig()
+        .then(() => tick(true, false))
+        .then((res) => sendResponse(res));
       return true;
     }
     if (msg && msg.type === "TRIGGER_TICK") {
@@ -359,6 +479,7 @@
   );
 
   loadConfig().then(() => {
+    startKeepAlivePort();
     pollTimerId = setInterval(() => tick(false, false), POLL_MS);
   });
 })();

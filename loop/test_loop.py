@@ -191,9 +191,77 @@ def test_lease_lock_and_sleep() -> None:
         assert s3["status"] == "SLEEPING"
 
 
+def test_bridge_multi_loop_endpoints() -> None:
+    from http.server import ThreadingHTTPServer
+    import threading
+    import urllib.request
+    from bridge_server import BridgeHandler
+
+    with tempfile.TemporaryDirectory() as tmp:
+        store = LoopStore(Path(tmp) / "bridge.db")
+        l1 = store.start_loop(mode="open", title="Loop Alpha", cwd=tmp)["loop_id"]
+        l2 = store.start_loop(mode="open", title="Loop Beta", cwd=tmp)["loop_id"]
+        # Put Loop Beta to sleep so we can verify independent per-loop readiness
+        store.checkpoint_loop(loop_id=l2, summary="Sleeping", sleep_minutes=15)
+
+        class TestHandler(BridgeHandler):
+            pass
+
+        TestHandler.store = store
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), TestHandler)
+        port = srv.server_address[1]
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            def req(path: str, method: str = "GET", body: dict | None = None) -> dict:
+                data = json.dumps(body).encode("utf-8") if body is not None else None
+                r = urllib.request.Request(
+                    f"http://127.0.0.1:{port}{path}",
+                    data=data,
+                    method=method,
+                    headers={"Content-Type": "application/json"} if data else {},
+                )
+                with urllib.request.urlopen(r, timeout=5) as resp:
+                    return json.loads(resp.read().decode("utf-8"))
+
+            loops_res = req("/loops")
+            assert loops_res["ok"] is True
+            assert loops_res["count"] == 2
+            assert loops_res["status"] == "ACTIVE"
+            by_id = {x["loop_id"]: x for x in loops_res["loops"]}
+            assert by_id[l1]["status"] == "ACTIVE"
+            assert by_id[l2]["status"] == "SLEEPING"
+
+            # /next for l1 should send with targeted loop_id; /next for l2 should not send
+            n1 = req("/next", "POST", {"loop_id": l1})
+            assert n1["should_send"] is True
+            assert l1 in n1["prompt"]
+
+            n1_custom = req("/next", "POST", {"loop_id": l1, "prompt": "Keep going on {loop_id}!"})
+            assert n1_custom["prompt"] == f"Keep going on {l1}!"
+
+            n1_custom_no_ph = req("/next", "POST", {"loop_id": l1, "prompt": "Keep going!"})
+            assert n1_custom_no_ph["prompt"] == f"Keep going! (loop_id: {l1})"
+
+            n2 = req("/next", "POST", {"loop_id": l2})
+            assert n2["should_send"] is False
+            assert n2["status"] == "SLEEPING"
+
+            # Stopping l1 leaves l2 untouched
+            st_stop = req("/stop", "POST", {"loop_id": l1, "reason": "done alpha"})
+            assert st_stop["status"] == "STOPPED"
+            loops_after = req("/loops")
+            assert loops_after["count"] == 1
+            assert loops_after["loops"][0]["loop_id"] == l2
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+
 if __name__ == "__main__":
     test_goal_mode_and_resume()
     test_open_mode_unlimited_and_stop()
     test_lease_lock_and_sleep()
     test_mcp_stdio_protocol()
+    test_bridge_multi_loop_endpoints()
     print("ALL TESTS PASSED")

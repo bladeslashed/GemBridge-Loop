@@ -5,7 +5,7 @@
   <title>GemBridge Loop Driver</title>
   <style>
     body {
-      width: 300px;
+      width: 320px;
       margin: 0;
       padding: 14px;
       font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
@@ -28,6 +28,7 @@
     }
     .ok { background: #1e3a2f; color: #7ee787; }
     .off { background: #3d2224; color: #f87171; }
+    .warn { background: #3d2f16; color: #fbbf24; }
     .card {
       background: #1d2026;
       border: 1px solid #2c313c;
@@ -36,21 +37,89 @@
       margin-bottom: 10px;
       line-height: 1.45;
     }
+    .section-title {
+      font-size: 11px;
+      font-weight: 600;
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+      color: #9aa0a6;
+      margin-bottom: 6px;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+    }
     .muted { color: #9aa0a6; font-size: 12px; }
     .row { display: flex; gap: 8px; margin-top: 8px; }
     button {
       flex: 1;
       border: 0;
       border-radius: 6px;
-      padding: 8px 10px;
+      padding: 7px 10px;
       font-size: 12px;
       font-weight: 600;
       cursor: pointer;
+    }
+    .btn-sm {
+      flex: 0 0 auto;
+      padding: 3px 7px;
+      font-size: 11px;
     }
     .primary { background: #4c8bf5; color: #fff; }
     .secondary { background: #2c313c; color: #e8eaed; }
     .danger { background: #b91c1c; color: #fff; }
     button:disabled { opacity: 0.5; cursor: not-allowed; }
+    label { display: block; font-size: 11px; color: #9aa0a6; margin-top: 6px; }
+    select, textarea {
+      width: 100%;
+      box-sizing: border-box;
+      margin-top: 4px;
+      padding: 6px 8px;
+      border-radius: 6px;
+      border: 1px solid #2c313c;
+      background: #14161a;
+      color: #e8eaed;
+      font-size: 12px;
+      font-family: inherit;
+    }
+    textarea {
+      resize: vertical;
+      line-height: 1.35;
+    }
+    details summary { cursor: pointer; font-size: 12px; color: #9aa0a6; }
+    .binding-item {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+      padding: 6px 0;
+      border-top: 1px solid #2c313c;
+    }
+    .binding-item:first-of-type { border-top: 0; padding-top: 2px; }
+    .binding-meta { min-width: 0; flex: 1; }
+    .binding-title {
+      font-size: 12px;
+      font-weight: 600;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .binding-sub {
+      font-size: 11px;
+      color: #9aa0a6;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .binding-actions { display: flex; gap: 4px; flex-shrink: 0; }
+    .pill {
+      display: inline-block;
+      font-size: 10px;
+      padding: 1px 5px;
+      border-radius: 4px;
+      background: #2c313c;
+      color: #cbd5e1;
+      margin-right: 4px;
+    }
   </style>
 </head>
 <body>
@@ -59,12 +128,16 @@
     <span id="bridgeBadge" class="badge off">Offline</span>
   </h1>
 
-  <div class="card" id="loopInfo">
-    <div class="muted">Checking local bridge...</div>
-  </div>
-
-  <div class="card">
-    <div id="pinInfo" class="muted">Auto-continue: OFF</div>
+  <div class="card" id="thisChatCard">
+    <div class="section-title">
+      <span>This Chat</span>
+      <span id="chatTag" class="muted"></span>
+    </div>
+    <div id="loopInfo" class="muted">Checking local bridge...</div>
+    <label for="loopSelect">Bound Loop</label>
+    <select id="loopSelect">
+      <option value="">Auto (next unclaimed loop)</option>
+    </select>
     <div class="row">
       <button id="toggleBtn" class="primary">Attach This Chat</button>
     </div>
@@ -73,6 +146,26 @@
       <button id="stopBtn" class="danger">Stop Loop</button>
     </div>
     <div id="actionMsg" class="muted" style="margin-top:8px;"></div>
+  </div>
+
+  <div class="card" id="bindingsCard" style="display:none;">
+    <div class="section-title">
+      <span>Active Chats (<span id="bindingsCount">0</span>)</span>
+      <button id="stopAllBtn" class="danger btn-sm" style="display:none;">Stop All</button>
+    </div>
+    <div id="bindingsList"></div>
+  </div>
+
+  <div class="card">
+    <details id="promptDetails">
+      <summary>Loop Message</summary>
+      <label for="continuePrompt">Auto-continue prompt (optional <code>{loop_id}</code>)</label>
+      <textarea id="continuePrompt" rows="3" spellcheck="false" placeholder="Use @gembridge-loop and @Gembridge to continue loop {loop_id}."></textarea>
+      <div class="row">
+        <button id="savePromptBtn" class="secondary">Save Message</button>
+        <button id="resetPromptBtn" class="secondary">Reset</button>
+      </div>
+    </details>
   </div>
 
   <script src="popup.js"></script>

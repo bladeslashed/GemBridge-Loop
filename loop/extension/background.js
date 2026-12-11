@@ -1,5 +1,9 @@
 const BRIDGE_BASE = "http://127.0.0.1:8799";
 const ALARM_NAME = "gembridge_loop_poll";
+const ACTIVE_COLOR = "#0ea5e9"; // Vivid Cyan-Blue for GemBridge
+
+let pollInFlight = false;
+let lastIconKey = "";
 
 async function fetchBridge(path, method = "GET", body = null) {
   const payload = body ? JSON.stringify(body) : undefined;
@@ -16,6 +20,121 @@ async function fetchBridge(path, method = "GET", body = null) {
   }
 }
 
+async function getBindings() {
+  const raw = await chrome.storage.local.get(["bindings", "enabled", "pinnedPath"]);
+  let bindings = raw.bindings && typeof raw.bindings === "object" ? { ...raw.bindings } : {};
+  // One-time migration from legacy single-chat storage
+  if (Object.keys(bindings).length === 0 && raw.enabled && raw.pinnedPath) {
+    bindings[String(raw.pinnedPath)] = {
+      loopId: "",
+      enabled: true,
+      title: "",
+      createdAt: Date.now()
+    };
+    await chrome.storage.local.set({ bindings, enabled: false, pinnedPath: "" });
+  }
+  return bindings;
+}
+
+function drawStatusIcon(size, bgColor) {
+  const canvas = new OffscreenCanvas(size, size);
+  const ctx = canvas.getContext("2d");
+  if (!ctx) return null;
+
+  const pad = size * 0.04;
+  const w = size - pad * 2;
+  const r = size * 0.22;
+
+  ctx.beginPath();
+  ctx.moveTo(pad + r, pad);
+  ctx.lineTo(pad + w - r, pad);
+  ctx.quadraticCurveTo(pad + w, pad, pad + w, pad + r);
+  ctx.lineTo(pad + w, pad + w - r);
+  ctx.quadraticCurveTo(pad + w, pad + w, pad + w - r, pad + w);
+  ctx.lineTo(pad + r, pad + w);
+  ctx.quadraticCurveTo(pad, pad + w, pad, pad + w - r);
+  ctx.lineTo(pad, pad + r);
+  ctx.quadraticCurveTo(pad, pad, pad + r, pad);
+  ctx.closePath();
+  ctx.fillStyle = bgColor;
+  ctx.fill();
+
+  const cx = size / 2;
+  const cy = size / 2;
+  const rad = size * 0.25;
+  ctx.strokeStyle = "#ffffff";
+  ctx.fillStyle = "#ffffff";
+  ctx.lineWidth = Math.max(2, size * 0.11);
+  ctx.lineCap = "round";
+
+  ctx.beginPath();
+  ctx.arc(cx, cy, rad, 0.35, Math.PI - 0.3);
+  ctx.stroke();
+
+  ctx.beginPath();
+  ctx.arc(cx, cy, rad, -Math.PI + 0.35, -0.3);
+  ctx.stroke();
+
+  const aSize = size * 0.14;
+  ctx.beginPath();
+  ctx.moveTo(cx + rad + aSize * 0.35, cy - aSize * 0.1);
+  ctx.lineTo(cx + rad - aSize * 0.85, cy - aSize * 0.45);
+  ctx.lineTo(cx + rad + aSize * 0.1, cy - aSize * 1.15);
+  ctx.closePath();
+  ctx.fill();
+
+  ctx.beginPath();
+  ctx.moveTo(cx - rad - aSize * 0.35, cy + aSize * 0.1);
+  ctx.lineTo(cx - rad + aSize * 0.85, cy + aSize * 0.45);
+  ctx.lineTo(cx - rad - aSize * 0.1, cy + aSize * 1.15);
+  ctx.closePath();
+  ctx.fill();
+
+  ctx.beginPath();
+  ctx.arc(cx, cy, size * 0.08, 0, Math.PI * 2);
+  ctx.fill();
+
+  return ctx.getImageData(0, 0, size, size);
+}
+
+async function updateActionVisual(status, offline = false, activeCount = 0) {
+  let color = "#475569"; // IDLE slate
+  let title = "GemBridge Loop Driver: IDLE";
+  if (offline) {
+    color = "#dc2626";
+    title = "GemBridge Loop Driver: Bridge Offline";
+  } else if (status === "ACTIVE") {
+    color = ACTIVE_COLOR;
+    title =
+      activeCount > 1
+        ? `GemBridge Loop Driver: ${activeCount} ACTIVE loops`
+        : "GemBridge Loop Driver: ACTIVE";
+  } else if (status === "SLEEPING" || status === "BUSY") {
+    color = "#f59e0b";
+    title = `GemBridge Loop Driver: ${status}`;
+  }
+
+  const badgeText = !offline && activeCount > 1 ? String(activeCount) : "";
+  const key = `${color}|${title}|${badgeText}`;
+  if (key === lastIconKey) return;
+  lastIconKey = key;
+
+  try {
+    if (typeof OffscreenCanvas !== "undefined") {
+      const i16 = drawStatusIcon(16, color);
+      const i32 = drawStatusIcon(32, color);
+      if (i16 && i32) {
+        await chrome.action.setIcon({ imageData: { 16: i16, 32: i32 } });
+      }
+    }
+    await chrome.action.setTitle({ title });
+    await chrome.action.setBadgeText({ text: badgeText });
+    if (badgeText) {
+      await chrome.action.setBadgeBackgroundColor({ color: "#0284c7" });
+    }
+  } catch {}
+}
+
 async function ensureAlarm() {
   try {
     const existing = await chrome.alarms.get(ALARM_NAME);
@@ -25,14 +144,18 @@ async function ensureAlarm() {
   } catch {}
 }
 
+async function injectIntoTab(tabId) {
+  if (!tabId) return;
+  try {
+    await chrome.scripting.executeScript({ target: { tabId }, files: ["content.js"] });
+  } catch {}
+}
+
 async function injectIntoOpenGeminiTabs() {
   try {
     const tabs = await chrome.tabs.query({ url: "https://gemini.google.com/*" });
     for (const tab of tabs) {
-      if (!tab.id) continue;
-      chrome.scripting
-        .executeScript({ target: { tabId: tab.id }, files: ["content.js"] })
-        .catch(() => {});
+      if (tab.id) injectIntoTab(tab.id);
     }
   } catch {}
 }
@@ -49,48 +172,104 @@ function sendTabMessage(tabId, msg) {
   });
 }
 
-async function nudgePinnedTabIfReady() {
-  const cfg = await chrome.storage.local.get(["enabled", "pinnedPath"]);
-  const enabled = Boolean(cfg.enabled);
-  const pinnedPath = String(cfg.pinnedPath || "");
-  if (!enabled || !pinnedPath) return;
-
-  const next = await fetchBridge("/next", "POST", {});
-  if (!next.ok || !next.data?.should_send) return;
-
-  const tabs = await chrome.tabs.query({ url: "https://gemini.google.com/*" });
-  const target = tabs.find((t) => {
-    if (!t.id || !t.url) return false;
-    try {
-      return new URL(t.url).pathname === pinnedPath;
-    } catch {
-      return false;
+async function nudgeBoundTabsIfReady() {
+  if (pollInFlight) return;
+  pollInFlight = true;
+  try {
+    const loopsResp = await fetchBridge("/loops", "GET");
+    if (!loopsResp.ok || loopsResp.offline) {
+      await updateActionVisual("OFFLINE", true, 0);
+      return;
     }
-  });
-  if (!target || !target.id) return;
 
-  let res = await sendTabMessage(target.id, { type: "TRIGGER_TICK" });
-  if (res.missingReceiver) {
-    try {
-      await chrome.scripting.executeScript({ target: { tabId: target.id }, files: ["content.js"] });
-      await sendTabMessage(target.id, { type: "TRIGGER_TICK" });
-    } catch {}
+    const loops = Array.isArray(loopsResp.data?.loops) ? loopsResp.data.loops : [];
+    const summaryStatus = loopsResp.data?.status || "IDLE";
+    await updateActionVisual(summaryStatus, false, loops.length);
+
+    if (loops.length === 0) return;
+
+    const bindings = await getBindings();
+    const enabledEntries = Object.entries(bindings).filter(([, b]) => b && b.enabled);
+    if (enabledEntries.length === 0) return;
+
+    const loopById = new Map(loops.map((l) => [l.loop_id, l]));
+    const claimedIds = new Set(
+      enabledEntries.map(([, b]) => String(b.loopId || "").trim()).filter(Boolean)
+    );
+    const hasUnclaimedActive = loops.some(
+      (l) => l.status === "ACTIVE" && !claimedIds.has(l.loop_id)
+    );
+
+    const tabs = await chrome.tabs.query({ url: "https://gemini.google.com/*" });
+    const tabByPath = new Map();
+    for (const t of tabs) {
+      if (!t.id || !t.url) continue;
+      try {
+        const p = new URL(t.url).pathname;
+        if (!tabByPath.has(p)) tabByPath.set(p, t.id);
+      } catch {}
+    }
+
+    for (const [chatPath, binding] of enabledEntries) {
+      const tabId = tabByPath.get(chatPath);
+      if (!tabId) continue;
+
+      const boundLoopId = String(binding.loopId || "").trim();
+      let shouldNudge = false;
+      if (boundLoopId) {
+        const lp = loopById.get(boundLoopId);
+        // Nudge if loop is ACTIVE (ready) OR if it disappeared (so content.js can auto-unbind/toast)
+        shouldNudge = !lp || lp.status === "ACTIVE";
+      } else {
+        shouldNudge = hasUnclaimedActive;
+      }
+      if (!shouldNudge) continue;
+
+      let res = await sendTabMessage(tabId, { type: "TRIGGER_TICK" });
+      if (res.missingReceiver) {
+        await injectIntoTab(tabId);
+        await sendTabMessage(tabId, { type: "TRIGGER_TICK" });
+      }
+    }
+  } finally {
+    pollInFlight = false;
   }
 }
+
+chrome.runtime.onConnect.addListener((port) => {
+  if (!port || port.name !== "loop-keepalive") return;
+  ensureAlarm();
+  port.onMessage.addListener((msg) => {
+    if (msg && msg.type === "PING") {
+      try {
+        port.postMessage({ type: "PONG", ts: Date.now() });
+      } catch {}
+    }
+  });
+});
+
+chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
+  if (changeInfo.status === "complete" && tab?.url?.startsWith("https://gemini.google.com/")) {
+    ensureAlarm();
+    injectIntoTab(tabId);
+  }
+});
 
 chrome.runtime.onInstalled.addListener(() => {
   ensureAlarm();
   injectIntoOpenGeminiTabs();
+  nudgeBoundTabsIfReady();
 });
 
 chrome.runtime.onStartup.addListener(() => {
   ensureAlarm();
   injectIntoOpenGeminiTabs();
+  nudgeBoundTabsIfReady();
 });
 
 chrome.alarms.onAlarm.addListener((alarm) => {
   if (alarm?.name === ALARM_NAME) {
-    nudgePinnedTabIfReady();
+    nudgeBoundTabsIfReady();
   }
 });
 
@@ -98,10 +277,21 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
   if (!msg || msg.type !== "BRIDGE_REQUEST") return false;
   ensureAlarm();
 
-  const path = String(msg.path || "/status");
+  const path = String(msg.path || "/loops");
   const method = String(msg.method || "GET").toUpperCase();
-  fetchBridge(path, method, msg.body || null).then((resp) => sendResponse(resp));
+  fetchBridge(path, method, msg.body || null).then((resp) => {
+    if (!resp.ok || resp.offline) {
+      updateActionVisual("OFFLINE", true, 0);
+    } else if (path === "/loops" && resp.data?.status) {
+      const cnt = Array.isArray(resp.data.loops) ? resp.data.loops.length : 0;
+      updateActionVisual(resp.data.status, false, cnt);
+    }
+    sendResponse(resp);
+  });
   return true;
 });
 
 ensureAlarm();
+injectIntoOpenGeminiTabs();
+nudgeBoundTabsIfReady();
+setInterval(() => nudgeBoundTabsIfReady(), 6000);

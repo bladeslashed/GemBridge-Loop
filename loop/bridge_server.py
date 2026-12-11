@@ -3,7 +3,7 @@
 Loopback-only HTTP bridge (http://127.0.0.1:8799) for the gembridge-loop Chrome extension.
 
 Zero external dependencies (Python 3.11+ stdlib). Reads/writes the same SQLite DB
-used by server.py and loop_ctl.py.
+used by server.py and loop_ctl.py. Supports multiple concurrent loops via loop_id.
 """
 
 from __future__ import annotations
@@ -13,11 +13,27 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 from typing import Any
+from urllib.parse import parse_qs, urlsplit
 
 from loop_store import LoopStore
 
 DEFAULT_PORT = int(os.environ.get("GEMBRIDGE_LOOP_BRIDGE_PORT", "8799"))
 DEFAULT_CONTINUE_PROMPT = "Use @gembridge-loop and @Gembridge to continue my active GemBridge loop."
+DEFAULT_TARGETED_PROMPT = "Use @gembridge-loop and @Gembridge to continue loop {loop_id}."
+
+
+def format_continue_prompt(custom_prompt: str, loop_id: str, targeted: bool) -> str:
+    base = (custom_prompt or "").strip()
+    lid = (loop_id or "").strip()
+    if not base:
+        if targeted and lid:
+            return DEFAULT_TARGETED_PROMPT.format(loop_id=lid)
+        return DEFAULT_CONTINUE_PROMPT
+    if "{loop_id}" in base:
+        return base.replace("{loop_id}", lid)
+    if targeted and lid and lid not in base:
+        return f"{base} (loop_id: {lid})"
+    return base
 
 
 class BridgeHandler(BaseHTTPRequestHandler):
@@ -39,20 +55,64 @@ class BridgeHandler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(raw)
 
+    def _active_loops_snapshot(self) -> dict[str, Any]:
+        listed = self.store.list_loops(status="ACTIVE", limit=50)
+        loops_out: list[dict[str, Any]] = []
+        has_active = False
+        has_waiting = False
+        for item in listed.get("loops", []):
+            lid = item["loop_id"]
+            st = self.store.get_status(loop_id=lid, claim_lease_sec=0)
+            live_status = st.get("status", "ACTIVE")
+            if live_status == "ACTIVE":
+                has_active = True
+            elif live_status in ("SLEEPING", "BUSY"):
+                has_waiting = True
+            loops_out.append(
+                {
+                    "loop_id": lid,
+                    "mode": st.get("mode", item.get("mode", "")),
+                    "title": st.get("title", item.get("title", "")),
+                    "status": live_status,
+                    "iteration": st.get("iteration", item.get("iteration", 0)),
+                    "max_iterations": st.get("max_iterations", item.get("max_iterations", 0)),
+                    "sleep_until": st.get("sleep_until", ""),
+                    "locked_until": st.get("locked_until", ""),
+                    "updated_at": st.get("updated_at", item.get("updated_at", "")),
+                }
+            )
+        summary_status = "ACTIVE" if has_active else ("SLEEPING" if has_waiting else "IDLE")
+        return {
+            "ok": True,
+            "count": len(loops_out),
+            "status": summary_status,
+            "loops": loops_out,
+        }
+
     def do_OPTIONS(self) -> None:
         self._send_json(200, {"ok": True})
 
     def do_GET(self) -> None:
-        if self.path == "/health":
+        parsed = urlsplit(self.path)
+        route = parsed.path
+        qs = parse_qs(parsed.query)
+        loop_id = (qs.get("loop_id", [""])[0] or "").strip() or None
+
+        if route == "/health":
             self._send_json(200, {"ok": True, "service": "gembridge-loop-bridge"})
             return
-        if self.path == "/status":
-            data = self.store.get_status(claim_lease_sec=0)
+        if route == "/loops":
+            self._send_json(200, self._active_loops_snapshot())
+            return
+        if route == "/status":
+            data = self.store.get_status(loop_id=loop_id, claim_lease_sec=0)
             self._send_json(200, data)
             return
         self._send_json(404, {"ok": False, "error": "Not found"})
 
     def do_POST(self) -> None:
+        parsed = urlsplit(self.path)
+        route = parsed.path
         length = int(self.headers.get("Content-Length") or 0)
         body: dict[str, Any] = {}
         if length > 0:
@@ -61,19 +121,25 @@ class BridgeHandler(BaseHTTPRequestHandler):
             except Exception:
                 body = {}
 
-        if self.path == "/next":
+        if route == "/next":
+            req_loop_id = str(body.get("loop_id") or "").strip() or None
             # Peek without claiming lease (the agent itself claims lease on loop__status)
-            st = self.store.get_status(claim_lease_sec=0)
+            st = self.store.get_status(loop_id=req_loop_id, claim_lease_sec=0)
             status = st.get("status", "IDLE")
+            actual_loop_id = str(st.get("loop_id") or req_loop_id or "")
             if status == "ACTIVE":
-                prompt = str(body.get("prompt") or DEFAULT_CONTINUE_PROMPT).strip()
+                prompt = format_continue_prompt(
+                    str(body.get("prompt") or ""),
+                    actual_loop_id,
+                    targeted=bool(req_loop_id),
+                )
                 self._send_json(
                     200,
                     {
                         "ok": True,
                         "should_send": True,
                         "status": "ACTIVE",
-                        "loop_id": st.get("loop_id", ""),
+                        "loop_id": actual_loop_id,
                         "mode": st.get("mode", ""),
                         "title": st.get("title", ""),
                         "iteration": st.get("iteration", 0),
@@ -88,7 +154,7 @@ class BridgeHandler(BaseHTTPRequestHandler):
                         "ok": True,
                         "should_send": False,
                         "status": status,
-                        "loop_id": st.get("loop_id", ""),
+                        "loop_id": actual_loop_id,
                         "title": st.get("title", ""),
                         "iteration": st.get("iteration", 0),
                         "sleep_until": st.get("sleep_until", ""),
@@ -97,9 +163,14 @@ class BridgeHandler(BaseHTTPRequestHandler):
                 )
             return
 
-        if self.path == "/stop":
+        if route == "/stop":
             reason = str(body.get("reason") or "Stopped from Chrome extension")
-            res = self.store.stop_all(reason=reason)
+            req_loop_id = str(body.get("loop_id") or "").strip() or None
+            stop_all = bool(body.get("stop_all", False))
+            if req_loop_id and not stop_all:
+                res = self.store.stop_loop(loop_id=req_loop_id, reason=reason)
+            else:
+                res = self.store.stop_all(reason=reason)
             self._send_json(200, res)
             return
 
