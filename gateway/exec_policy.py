@@ -222,7 +222,8 @@ def _is_tool_call_readonly(tool: str, args: list[str]) -> bool:
             return False
         if sub == "branch":
             mutating_branch_flags = {
-                "-d", "-D", "-m", "-M", "-c", "-C", "--delete", "--move", "--copy",
+                "-d", "-D", "-m", "-M", "-c", "-C", "-u", "-f",
+                "--delete", "--move", "--copy", "--force", "--edit-description",
                 "--set-upstream-to", "--unset-upstream",
             }
             for tok in args[idx + 1 :]:

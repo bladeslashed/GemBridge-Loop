@@ -253,7 +253,20 @@ def _error_response(req_id: Any, code: int, message: str) -> dict[str, Any]:
 
 def _int_arg(args: dict[str, Any], key: str, default: int) -> int:
     val = args.get(key)
-    return default if (val is None or val == "") else int(val)
+    if val is None or val == "":
+        return default
+    if isinstance(val, bool):
+        raise ValueError(f"'{key}' must be an integer, not boolean")
+    return int(val)
+
+
+def _opt_int_arg(args: dict[str, Any], key: str) -> int | None:
+    val = args.get(key)
+    if val is None or val == "":
+        return None
+    if isinstance(val, bool):
+        raise ValueError(f"'{key}' must be an integer, not boolean")
+    return int(val)
 
 
 def _bool_arg(args: dict[str, Any], key: str, default: bool) -> bool:
@@ -277,7 +290,7 @@ def _handle_tool_call(store: LoopStore, name: str, args: dict[str, Any]) -> dict
                 verify_cmd=args.get("verify_cmd") or "",
                 verify_timeout_sec=_int_arg(args, "verify_timeout_sec", 60),
                 cwd=args.get("cwd") or "",
-                max_iterations=None if args.get("max_iterations") in (None, "") else int(args["max_iterations"]),
+                max_iterations=_opt_int_arg(args, "max_iterations"),
                 scratchpad=args.get("scratchpad") or "",
             )
         elif name == "checkpoint":
@@ -343,7 +356,15 @@ def main() -> None:
 
         req_id = req.get("id")
         method = req.get("method", "")
-        params = req.get("params") or {}
+        raw_params = req.get("params")
+        if raw_params is None:
+            params: dict[str, Any] = {}
+        elif isinstance(raw_params, dict):
+            params = raw_params
+        else:
+            if req_id is not None:
+                _write_message(_error_response(req_id, -32602, "params must be an object"))
+            continue
 
         # Notifications have no id and require no response
         if req_id is None and method.startswith("notifications/"):

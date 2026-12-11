@@ -280,6 +280,14 @@ async function refresh() {
     } catch {}
   }
 
+  detectedUnboundTabs.sort((a, b) => {
+    const idx = (p) => {
+      const m = String(p || "").match(/^\/u\/(\d+)(?:\/|$)/);
+      return m ? Number(m[1]) : 0;
+    };
+    return idx(a.path) - idx(b.path) || a.path.localeCompare(b.path);
+  });
+
   if (enabledEntries.length > 0 || detectedUnboundTabs.length > 0 || cachedLoops.length > 1) {
     bindingsCard.style.display = "block";
     bindingsCount.textContent =
@@ -476,20 +484,28 @@ document.getElementById("stopBtn").addEventListener("click", async () => {
     return;
   }
 
-  await bridgeRequest("/stop", "POST", {
+  const res = await bridgeRequest("/stop", "POST", {
     loop_id: targetId,
     reason: "Stopped from Chrome extension popup"
   });
+  if (!res.ok) {
+    setActionMsg(res.offline ? "Bridge offline — could not stop." : (res.data?.error || res.error || "Stop failed."));
+    return;
+  }
   await clearBindings({ loopId: targetId });
   setActionMsg(`Stopped ${targetId}.`);
   await refresh();
 });
 
 document.getElementById("stopAllBtn").addEventListener("click", async () => {
-  await bridgeRequest("/stop", "POST", {
+  const res = await bridgeRequest("/stop", "POST", {
     stop_all: true,
     reason: "Stopped all loops from Chrome extension popup"
   });
+  if (!res.ok) {
+    setActionMsg(res.offline ? "Bridge offline — could not stop all." : (res.data?.error || res.error || "Stop all failed."));
+    return;
+  }
   await clearBindings({ all: true });
   setActionMsg("Stopped all loops.");
   await refresh();

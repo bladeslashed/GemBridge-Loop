@@ -57,42 +57,48 @@ def main() -> None:
     args = parser.parse_args()
     store = LoopStore()
 
-    if args.cmd == "list":
-        res = store.list_loops(status=args.status, limit=args.limit)
-    elif args.cmd == "status":
-        res = store.get_status(loop_id=args.loop_id, claim_lease_sec=0)
-    elif args.cmd == "stop":
-        res = store.stop_loop(loop_id=args.loop_id, reason=args.reason)
-    elif args.cmd == "stop-all":
-        res = store.stop_all(reason=args.reason)
-    elif args.cmd == "sleep":
-        res = store.sleep_loop(loop_id=args.loop_id, sleep_minutes=args.minutes, reason=args.reason)
-    elif args.cmd == "wake":
-        res = store.clear_sleep(loop_id=args.loop_id)
-    elif args.cmd == "start-goal":
-        res = store.start_loop(
-            mode="goal",
-            title=args.title,
-            goal=args.goal,
-            instructions=args.instructions,
-            criteria=args.criteria,
-            verify_cmd=args.verify,
-            cwd=args.cwd,
-            max_iterations=args.max_iterations,
-        )
-    elif args.cmd == "start-open":
-        res = store.start_loop(
-            mode="open",
-            title=args.title,
-            instructions=args.instructions,
-            verify_cmd=args.verify,
-            cwd=args.cwd,
-            max_iterations=args.max_iterations,
-        )
-    else:
+    try:
+        if args.cmd == "list":
+            res = store.list_loops(status=args.status, limit=args.limit)
+        elif args.cmd == "status":
+            res = store.get_status(loop_id=args.loop_id, claim_lease_sec=0)
+        elif args.cmd == "stop":
+            res = store.stop_loop(loop_id=args.loop_id, reason=args.reason)
+        elif args.cmd == "stop-all":
+            res = store.stop_all(reason=args.reason)
+        elif args.cmd == "sleep":
+            res = store.sleep_loop(loop_id=args.loop_id, sleep_minutes=args.minutes, reason=args.reason)
+        elif args.cmd == "wake":
+            res = store.clear_sleep(loop_id=args.loop_id)
+        elif args.cmd == "start-goal":
+            res = store.start_loop(
+                mode="goal",
+                title=args.title,
+                goal=args.goal,
+                instructions=args.instructions,
+                criteria=args.criteria,
+                verify_cmd=args.verify,
+                cwd=args.cwd,
+                max_iterations=args.max_iterations,
+            )
+        elif args.cmd == "start-open":
+            res = store.start_loop(
+                mode="open",
+                title=args.title,
+                instructions=args.instructions,
+                verify_cmd=args.verify,
+                cwd=args.cwd,
+                max_iterations=args.max_iterations,
+            )
+        else:
+            sys.exit(1)
+    except Exception as exc:
+        print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False, indent=2))
         sys.exit(1)
 
     print(json.dumps(res, ensure_ascii=False, indent=2))
+    if isinstance(res, dict) and res.get("ok") is False:
+        sys.exit(1)
 
 
 if __name__ == "__main__":

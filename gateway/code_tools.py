@@ -149,7 +149,7 @@ def extract_code_outline(path: Path, text: str, *, max_symbols: int = 200) -> di
                 continue
             if in_fence:
                 continue
-            m = re.match(r"^(#{1,4})\s+(.+?)\s*$", ln)
+            m = re.match(r"^(#{1,6})\s+(.+?)\s*#*\s*$", ln)
             if m:
                 symbols.append(
                     {
@@ -242,11 +242,13 @@ def find_closest_patch_hint(text: str, target: str, *, max_file_chars: int = 104
     max_starts = max(1, len(file_lines) - win + 1)
     step = 1 if max_starts <= 800 else max(1, max_starts // 800)
     candidate_starts: list[int] = list(range(0, max_starts, step))
+    candidate_set: set[int] = set(candidate_starts)
     if first_nonempty:
         needle_tok = first_nonempty[:24]
         for idx, ln in enumerate(file_lines[:max_starts]):
-            if needle_tok in ln.strip() and idx not in candidate_starts:
+            if needle_tok in ln.strip() and idx not in candidate_set:
                 candidate_starts.append(idx)
+                candidate_set.add(idx)
 
     for start in candidate_starts[:1200]:
         chunk = "\n".join(ln.strip() for ln in file_lines[start : start + win])

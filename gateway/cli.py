@@ -274,7 +274,11 @@ def _is_tailscale_funnel_available() -> bool:
 def _copy_clipboard(secret: str) -> bool:
     try:
         if IS_WIN:
-            subprocess.run(["clip"], input=secret.encode("ascii"), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True, timeout=5, creationflags=CREATE_NO_WINDOW)
+            try:
+                raw = secret.encode("ascii")
+            except UnicodeEncodeError:
+                raw = secret.encode("utf-16-le")
+            subprocess.run(["clip"], input=raw, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True, timeout=5, creationflags=CREATE_NO_WINDOW)
             return True
         if sys.platform == "darwin" and shutil.which("pbcopy"):
             subprocess.run(["pbcopy"], input=secret.encode("utf-8"), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True, timeout=5)
@@ -351,7 +355,7 @@ def _ensure_ripgreprc(home_dir: Path) -> None:
 
 def _validate_home_dir(home_dir: Path) -> Path:
     resolved = home_dir.expanduser().resolve()
-    if resolved == resolved.parent or resolved == Path.home().resolve():
+    if cfg.is_broad_root_dir(resolved):
         raise ValueError(
             f"Refusing to use filesystem root or user home directory ({resolved}) as control plane."
         )

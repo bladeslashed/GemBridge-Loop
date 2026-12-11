@@ -310,22 +310,30 @@ fn run_readonly_sql(db_path: &str, sql: &str) -> Result<(Vec<String>, Vec<Vec<St
 fn sqlite_wake_loop(db_path: &str, loop_id: &str) -> Result<(), String> {
     let conn = Connection::open(db_path).map_err(|e| format!("Open DB failed: {e}"))?;
     let _ = conn.busy_timeout(Duration::from_secs(5));
-    conn.execute(
-        "UPDATE loops SET sleep_until = '', locked_until = '', updated_at = strftime('%Y-%m-%dT%H:%M:%S+00:00', 'now') WHERE id = ?1",
-        [loop_id],
-    )
-    .map_err(|e| format!("Update failed: {e}"))?;
+    let changed = conn
+        .execute(
+            "UPDATE loops SET sleep_until = '', locked_until = '', updated_at = strftime('%Y-%m-%dT%H:%M:%S+00:00', 'now') WHERE id = ?1",
+            [loop_id],
+        )
+        .map_err(|e| format!("Update failed: {e}"))?;
+    if changed == 0 {
+        return Err(format!("Loop '{loop_id}' not found"));
+    }
     Ok(())
 }
 
 fn sqlite_stop_loop(db_path: &str, loop_id: &str) -> Result<(), String> {
     let conn = Connection::open(db_path).map_err(|e| format!("Open DB failed: {e}"))?;
     let _ = conn.busy_timeout(Duration::from_secs(5));
-    conn.execute(
-        "UPDATE loops SET status = 'STOPPED', stop_reason = 'Stopped from Loop Viewer', sleep_until = '', locked_until = '', updated_at = strftime('%Y-%m-%dT%H:%M:%S+00:00', 'now') WHERE id = ?1",
-        [loop_id],
-    )
-    .map_err(|e| format!("Stop failed: {e}"))?;
+    let changed = conn
+        .execute(
+            "UPDATE loops SET status = 'STOPPED', stop_reason = 'Stopped from Loop Viewer', sleep_until = '', locked_until = '', updated_at = strftime('%Y-%m-%dT%H:%M:%S+00:00', 'now') WHERE id = ?1",
+            [loop_id],
+        )
+        .map_err(|e| format!("Stop failed: {e}"))?;
+    if changed == 0 {
+        return Err(format!("Loop '{loop_id}' not found"));
+    }
     Ok(())
 }
 
@@ -610,7 +618,7 @@ impl eframe::App for LoopViewerApp {
                 {
                     self.source = SourceKind::GeminiMcpCloud;
                     self.selected_id = None;
-                    if self.detail_tab == DetailTab::SqlQuery {
+                    if self.detail_tab != DetailTab::Overview {
                         self.detail_tab = DetailTab::Overview;
                     }
                     self.refresh();
@@ -857,7 +865,7 @@ impl eframe::App for LoopViewerApp {
                             &lp.title
                         });
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if lp.status == "ACTIVE" {
+                            if matches!(lp.status.as_str(), "ACTIVE" | "SLEEPING" | "BUSY") {
                                 if ui.button("Stop This Loop").clicked() {
                                     action_stop = true;
                                 }

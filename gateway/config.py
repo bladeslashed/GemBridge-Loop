@@ -635,6 +635,8 @@ def parse_extra_mounts(
         p_str = _strip_quotes(path_raw.strip())
         if not alias or not p_str or not _EXTRA_ROOT_ALIAS_RE.fullmatch(alias):
             continue
+        if os.name == "nt" and len(p_str) == 2 and p_str[0].isalpha() and p_str[1] == ":":
+            p_str += "\\"
         try:
             cand = Path(p_str).expanduser()
             if cand != cand.parent and is_link_or_junction(cand):

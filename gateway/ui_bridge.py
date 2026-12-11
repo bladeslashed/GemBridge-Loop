@@ -71,7 +71,7 @@ def _validate_candidate_root_dir(
     if _is_os_protected_system_path(resolved):
         raise ValueError(f"Refusing protected OS system directory for {label}: {resolved}")
     if not allow_broad_roots:
-        if resolved == resolved.parent or resolved == Path.home().resolve():
+        if cfg.is_broad_root_dir(resolved):
             raise ValueError(
                 f"Refusing filesystem root or user home directory for {label}: {resolved} "
                 "(enable 'Allow Drive / Full-PC Roots' in /ui first)"

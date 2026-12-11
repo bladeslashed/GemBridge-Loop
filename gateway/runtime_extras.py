@@ -249,11 +249,9 @@ class CheckpointStore:
         idx = 0
         while idx < len(remaining) and (len(remaining) > self.max_entries or total_bytes > self.max_total_bytes):
             _, cid, sz, path = remaining[idx]
-            if cid == keep_id and len(remaining) <= self.max_entries:
+            if cid == keep_id:
                 idx += 1
                 continue
-            if cid == keep_id and len(remaining) == 1:
-                break
             shutil.rmtree(path, ignore_errors=True)
             total_bytes -= sz
             remaining.pop(idx)

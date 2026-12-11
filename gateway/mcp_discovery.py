@@ -206,13 +206,16 @@ def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
         dir=str(path.parent),
     )
     tmp_path = Path(tmp_name)
+    fd_owned = True
     try:
         if os.name != "nt":
             try:
                 os.fchmod(fd, 0o600)
             except OSError:
                 pass
-        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
+        fh = os.fdopen(fd, "w", encoding="utf-8", newline="\n")
+        fd_owned = False
+        with fh:
             fh.write(data)
             fh.flush()
             try:
@@ -221,7 +224,13 @@ def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
                 pass
         _tighten_file_acl(tmp_path)
         os.replace(tmp_path, path)
+        _tighten_file_acl(path)
     except Exception:
+        if fd_owned:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
         try:
             tmp_path.unlink(missing_ok=True)
         except OSError:

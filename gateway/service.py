@@ -175,7 +175,7 @@ def render_systemd_unit(
             "",
             "[Service]",
             "Type=simple",
-            f"WorkingDirectory={home_str}",
+            f"WorkingDirectory={_systemd_quote(home_str)}",
             f"ExecStart={_systemd_quote(py_exe)} {_systemd_quote(ctl_py)} run --home {_systemd_quote(home_str)}",
             "Restart=on-failure",
             "RestartSec=5",
@@ -299,7 +299,12 @@ def render_unix_service_files(
 
 
 def _run_ps(ps_script: str, extra_env: dict[str, str], timeout: int = 20) -> subprocess.CompletedProcess[str]:
-    env = os.environ.copy()
+    env = {
+        k: v
+        for k, v in os.environ.items()
+        if k not in {"TASK_GATEWAY_TOKEN", "LAGK_ENV_FILE"}
+        and not k.startswith("LOCAL_SHELL_MCP_")
+    }
     env.update(extra_env)
     return subprocess.run(
         [_powershell_exe(), "-NoProfile", "-Command", ps_script],

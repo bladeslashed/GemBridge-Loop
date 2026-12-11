@@ -252,7 +252,7 @@
       sel.removeAllRanges();
       sel.addRange(range);
       const inserted = document.execCommand("insertText", false, text);
-      if (!inserted) {
+      if (!inserted || !(composer.textContent || "").trim()) {
         composer.textContent = text;
         composer.dispatchEvent(new InputEvent("input", { bubbles: true, data: text, inputType: "insertText" }));
       }
@@ -347,7 +347,12 @@
     }
     // Fallback if service worker was temporarily unreachable
     const fresh = await chrome.storage.local.get(["bindings"]);
-    const next = fresh.bindings && typeof fresh.bindings === "object" ? { ...fresh.bindings } : {};
+    const rawB = fresh.bindings && typeof fresh.bindings === "object" ? fresh.bindings : {};
+    const next = {};
+    for (const [k, v] of Object.entries(rawB)) {
+      const norm = normalizeChatPath(k);
+      next[norm] = mergeBindingEntry(next[norm], v);
+    }
     if (patch === null) {
       delete next[normTarget];
     } else {

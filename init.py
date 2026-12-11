@@ -106,7 +106,10 @@ def _detect_tailscale_url() -> str:
         )
         if proc.returncode != 0:
             return ""
-        dns = ((json.loads(proc.stdout).get("Self") or {}).get("DNSName") or "").strip().rstrip(".")
+        data = json.loads(proc.stdout)
+        if str(data.get("BackendState") or "") not in ("", "Running"):
+            return ""
+        dns = ((data.get("Self") or {}).get("DNSName") or "").strip().rstrip(".")
         if dns and dns.endswith(".ts.net"):
             return f"https://{dns}"
     except Exception:
@@ -188,7 +191,7 @@ def _copy_to_clipboard(secret: str) -> bool:
             try:
                 raw = secret.encode("ascii")
             except UnicodeEncodeError:
-                raw = secret.encode("utf-16")
+                raw = secret.encode("utf-16-le")
             subprocess.run(
                 ["clip"],
                 input=raw,

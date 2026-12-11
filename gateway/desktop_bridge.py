@@ -212,7 +212,12 @@ def _notify_action(payload: dict[str, Any]) -> dict[str, Any]:
 
     _check_notify_rate_limit()
 
-    env = os.environ.copy()
+    env = {
+        k: v
+        for k, v in os.environ.items()
+        if k not in {"TASK_GATEWAY_TOKEN", "LAGK_ENV_FILE"}
+        and not k.startswith("LOCAL_SHELL_MCP_")
+    }
     env["GB_NOTIFY_TITLE"] = title
     env["GB_NOTIFY_BODY"] = body
     delivered = False
@@ -312,7 +317,7 @@ def _clipboard_write_action(payload: dict[str, Any]) -> dict[str, Any]:
                 raise RuntimeError("Clipboard utility (Set-Clipboard / clip) not available")
             proc = subprocess.run(
                 [clip_bin],
-                input=text.encode("utf-16"),
+                input=text.encode("utf-16-le"),
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
                 timeout=5,

@@ -218,7 +218,20 @@ async function nudgeBoundTabsIfReady() {
     const summaryStatus = loopsResp.data?.status || "IDLE";
     await updateActionVisual(summaryStatus, false, loops.length);
 
-    const bindings = await getBindings();
+    let bindings = await getBindings();
+    const nowMs = Date.now();
+    for (const [chatPath, b] of Object.entries(bindings)) {
+      if (
+        b &&
+        b.enabled &&
+        !String(b.loopId || "").trim() &&
+        b.autoAttached &&
+        b.createdAt &&
+        nowMs - b.createdAt > 180000
+      ) {
+        bindings = await updateBinding(chatPath, null);
+      }
+    }
     const enabledEntries = Object.entries(bindings).filter(([, b]) => b && b.enabled);
     if (enabledEntries.length === 0) return;
 

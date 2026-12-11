@@ -343,10 +343,16 @@ def build_rest_routes(ctx: GatewayContext) -> tuple[list[Route], dict[str, Any]]
                     "Invalid glob pattern",
                     hint="Pass a plain glob like '*.py' or 'src/**/*.ts' without leading '-' or NUL bytes.",
                 )
-            max_results = max(1, min(200, int(body.get("max_results", 50))))
+            raw_max = body.get("max_results", 50)
+            max_results = max(1, min(200, 50 if (raw_max is None or isinstance(raw_max, bool)) else int(raw_max)))
             output_mode = str(body.get("output_mode", "content") or "content").strip().lower()
-            context_lines = int(body.get("context_lines", 0) or 0)
-            case_sensitive = bool(body.get("case_sensitive", True))
+            raw_ctx = body.get("context_lines", 0)
+            context_lines = 0 if (raw_ctx is None or isinstance(raw_ctx, bool)) else int(raw_ctx)
+            raw_cs = body.get("case_sensitive", True)
+            if isinstance(raw_cs, str):
+                case_sensitive = raw_cs.strip().lower() not in ("0", "false", "no", "off")
+            else:
+                case_sensitive = True if raw_cs is None else bool(raw_cs)
             path_raw = str(body.get("path", ".") or ".")
 
             res = await _execute_single_search(

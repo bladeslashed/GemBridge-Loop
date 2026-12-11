@@ -163,7 +163,7 @@ def _validate_workspace_path(
         cand = rel_base / cleaned
 
     # Pre-resolve symlink / junction inspection for components inside workspace
-    if require_file and (cand.is_symlink() or (hasattr(cand, "is_junction") and cand.is_junction())):
+    if require_file and cfg.is_link_or_junction(cand):
         raise PermissionError(f"Refusing symlink/junction in {label}: {raw_path}")
     try:
         rel_raw = cand.relative_to(ws_root)
@@ -173,7 +173,7 @@ def _validate_workspace_path(
         cur = ws_root
         for seg in rel_raw.parts:
             cur = cur / seg
-            if cur.is_symlink() or (hasattr(cur, "is_junction") and cur.is_junction()):
+            if cfg.is_link_or_junction(cur):
                 if not _is_within(cur, ws_root):
                     raise PermissionError(f"Symlink/junction escapes workspace root in {label}: {raw_path}")
                 if require_file:

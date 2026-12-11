@@ -294,7 +294,7 @@ class LoopStore:
                     (instructions or "").strip(),
                     json.dumps(norm_criteria),
                     (verify_cmd or "").strip(),
-                    max(1, min(int(verify_timeout_sec), 180)),
+                    max(1, min(int(60 if verify_timeout_sec in (None, "") else verify_timeout_sec), 180)),
                     cwd_clean,
                     max_iter,
                     (scratchpad or "").strip(),
@@ -637,7 +637,7 @@ class LoopStore:
         sleep_minutes: int = 15,
         reason: str = "",
     ) -> dict[str, Any]:
-        mins = max(1, min(int(sleep_minutes or 15), 720))
+        mins = max(1, min(int(15 if sleep_minutes is None else sleep_minutes), 720))
         now = _utc_now()
         until = _utc_after(mins * 60)
         with self._connect() as conn:

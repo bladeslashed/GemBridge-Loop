@@ -101,8 +101,11 @@ def _check_owner_only_acl(path: Path) -> tuple[bool, str]:
             return False, f"icacls check failed: {exc}"
         if proc.returncode != 0:
             return False, f"icacls returned rc={proc.returncode}"
-        low = (proc.stdout or "").lower()
-        found_bad = [tok for tok in _WIN_PERMISSIVE_ACL_TOKENS if tok in low]
+        raw_out = (proc.stdout or "").lower()
+        path_prefix = str(path).lower()
+        if raw_out.startswith(path_prefix):
+            raw_out = raw_out[len(path_prefix):]
+        found_bad = [tok for tok in _WIN_PERMISSIVE_ACL_TOKENS if tok in raw_out]
         if found_bad:
             return False, f"permissive Windows ACL entries detected ({', '.join(found_bad)})"
         return True, "owner-only Windows ACL verified"

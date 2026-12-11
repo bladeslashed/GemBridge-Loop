@@ -195,7 +195,8 @@ class BridgeHandler(BaseHTTPRequestHandler):
         if route == "/sleep":
             req_loop_id = str(body.get("loop_id") or "").strip() or None
             try:
-                mins = int(body.get("sleep_minutes") or 15)
+                raw_mins = body.get("sleep_minutes")
+                mins = 15 if raw_mins in (None, "") else int(raw_mins)
             except (TypeError, ValueError):
                 mins = 15
             reason = str(body.get("reason") or "Rate-limit / quota cooldown")

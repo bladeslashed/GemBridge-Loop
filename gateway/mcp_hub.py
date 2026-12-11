@@ -1443,10 +1443,13 @@ class McpHub:
         terms = [t for t in q_norm.split() if t]
         server_filter = str(server or "").strip()
         try:
-            lim = max(1, min(100, int(limit)))
+            lim = 25 if isinstance(limit, bool) else max(1, min(100, int(limit)))
         except (TypeError, ValueError):
             lim = 25
-        inc_schema = bool(include_schema)
+        if isinstance(include_schema, str):
+            inc_schema = include_schema.strip().lower() in ("1", "true", "yes", "on")
+        else:
+            inc_schema = bool(include_schema)
 
         with self._config_lock:
             # Order catalog servers first, then direct servers
@@ -1517,11 +1520,16 @@ class McpHub:
     ) -> dict[str, Any]:
         query = str(arguments.get("query") or "")
         server_filter = str(arguments.get("server") or "")
+        raw_lim = arguments.get("limit", 25)
         try:
-            limit = max(1, min(100, int(arguments.get("limit", 25))))
+            limit = 25 if isinstance(raw_lim, bool) else max(1, min(100, int(raw_lim)))
         except (TypeError, ValueError):
             limit = 25
-        include_schema = bool(arguments.get("include_schema", False))
+        raw_inc = arguments.get("include_schema", False)
+        if isinstance(raw_inc, str):
+            include_schema = raw_inc.strip().lower() in ("1", "true", "yes", "on")
+        else:
+            include_schema = bool(raw_inc)
         data = self.search_tools(
             query,
             server=server_filter,

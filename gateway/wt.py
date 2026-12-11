@@ -114,7 +114,12 @@ def _resolve_git_exe() -> str:
 
 
 def _git_subprocess_env(target_path: Path | None = None) -> dict[str, str]:
-    env = os.environ.copy()
+    env = {
+        k: v
+        for k, v in os.environ.items()
+        if k not in {"TASK_GATEWAY_TOKEN", "LAGK_ENV_FILE"}
+        and not k.startswith("LOCAL_SHELL_MCP_")
+    }
     env["NoDefaultCurrentDirectoryInExePath"] = "1"
     ws_root = WORKSPACE_ROOT.resolve()
     ws_parent = ws_root.parent
@@ -132,6 +137,7 @@ def run_git(repo: Path, args: list[str], check: bool = True) -> subprocess.Compl
         encoding="utf-8",
         errors="replace",
         env=_git_subprocess_env(repo),
+        timeout=25,
         creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
     )
     if check and proc.returncode != 0:

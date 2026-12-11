@@ -280,6 +280,7 @@ def _python_search_files(
                 if ctx_n > 0:
                     all_lines: list[tuple[int, str, bool]] = []
                     hit_indices: list[int] = []
+                    post_lines_remaining: int | None = None
                     for lineno, raw_ln in enumerate(fh, 1):
                         if (lineno & 255) == 0 and time.monotonic() >= deadline:
                             truncated = True
@@ -294,12 +295,23 @@ def _python_search_files(
                         if is_pem:
                             if has_end:
                                 in_pem = False
+                            if post_lines_remaining is not None:
+                                post_lines_remaining -= 1
+                                if post_lines_remaining <= 0:
+                                    break
+                            continue
+                        if post_lines_remaining is not None:
+                            post_lines_remaining -= 1
+                            if post_lines_remaining <= 0:
+                                break
                             continue
                         if regex.search(ln[:MAX_PY_SEARCH_LINE_CHARS]):
                             hit_indices.append(len(all_lines) - 1)
                             file_hits += 1
                             if file_hits >= 20:
-                                break
+                                post_lines_remaining = ctx_n
+                                if post_lines_remaining <= 0:
+                                    break
                     if not hit_indices:
                         return
                     emitted: set[int] = set()

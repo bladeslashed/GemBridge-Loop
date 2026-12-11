@@ -130,6 +130,9 @@ if IS_WIN:
         ctypes.POINTER(wintypes.DWORD),
     ]
     _KERNEL32.QueryFullProcessImageNameW.restype = wintypes.BOOL
+    _KERNEL32.GetExitCodeProcess.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+    _KERNEL32.GetExitCodeProcess.restype = wintypes.BOOL
+    STILL_ACTIVE = 259
 
 
 @dataclass(frozen=True)
@@ -325,8 +328,13 @@ def _pid_alive(pid: int) -> bool:
         h = _KERNEL32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
         if not h:
             return False
-        _KERNEL32.CloseHandle(h)
-        return True
+        try:
+            exit_code = wintypes.DWORD(0)
+            if _KERNEL32.GetExitCodeProcess(h, ctypes.byref(exit_code)):
+                return int(exit_code.value) == STILL_ACTIVE
+            return True
+        finally:
+            _KERNEL32.CloseHandle(h)
     try:
         os.kill(pid, 0)
         return True

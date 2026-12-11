@@ -1,6 +1,6 @@
 @echo off
 cd /d "%~dp0"
-where python >nul 2>nul
+python --version >nul 2>nul
 if %errorlevel%==0 (
     python bridge_server.py
 ) else (
