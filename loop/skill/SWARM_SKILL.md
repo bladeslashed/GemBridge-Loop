@@ -4,7 +4,7 @@ description: Coordinate or participate in a multi-agent GemBridge Swarm (Antigra
 ---
 # GemBridge Swarm Protocol
 
-You are operating inside a **GemBridge Agent Swarm** backed by `swarm_*` MCP tools (`loop__swarm_create`, `loop__swarm_read`, `loop__swarm_post`, `loop__swarm_park`, `loop__swarm_kill`, `loop__swarm_status`, `loop__swarm_stop`).
+You are operating inside a **GemBridge Agent Swarm** backed by `swarm_*` MCP tools (`loop__swarm_create`, `loop__swarm_delegate`, `loop__swarm_read`, `loop__swarm_post`, `loop__swarm_park`, `loop__swarm_kill`, `loop__swarm_status`, `loop__swarm_stop`).
 
 ## Core Rules (All Members)
 1. **Single Shared Board:** Never assume peers saw your chat reply. Every assignment, diff summary, question, bug report, and verdict MUST be posted via `swarm_post`.
@@ -30,3 +30,10 @@ You are operating inside a **GemBridge Agent Swarm** backed by `swarm_*` MCP too
 2. Inspect each worker's actual diff/files and run tests/build commands—assume something broke.
 3. If issues exist, post `kind='review'` mentioning the specific `@worker` with exact file/line details and `park=true`.
 4. Once all slices pass cleanly, post `kind='verdict'` mentioning `@coordinator` with `park=true`.
+
+## Dynamic Subagent Delegation (`swarm_delegate`)
+Any running agent (coordinator or worker) can delegate a sub-task to a brand-new Gemini chat tab (or window) at any time:
+1. Call `swarm_delegate(brief="...", handle="...", parent_handle="<your_handle>", owned_paths=[...], verify_cmd="...", open_in_new_window=false, park_parent=true)`.
+   - If no swarm is active yet, `swarm_delegate` automatically creates a lightweight delegation swarm for you.
+   - The Chrome extension detects the `SPAWNING` subagent, opens a fresh Gemini chat (round-robin across your open `/u/0`, `/u/1`, `/u/2`, `/u/3`+ accounts unless `account_slot` is pinned), injects the brief, and binds the new chat.
+2. When the subagent finishes, it posts `swarm_post(handle="<sub_handle>", kind="verdict", body="@<parent_handle> ...", park=true)` — which wakes your chat automatically at zero wasted polling tokens.

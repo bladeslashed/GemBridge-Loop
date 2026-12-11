@@ -279,6 +279,34 @@ TOOLS: list[dict[str, Any]] = [
         },
     },
     {
+        "name": "swarm_delegate",
+        "description": (
+            "Dynamically delegate a subagent by opening a new Gemini chat tab (or window) via the Chrome extension. "
+            "Attaches to the active swarm or auto-creates a delegation swarm if none exists, delivers the brief, "
+            "and instructs the subagent to @mention parent_handle when done."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "required": ["brief"],
+            "properties": {
+                "brief": {"type": "string", "description": "Self-contained task prompt/brief for the new subagent chat."},
+                "handle": {"type": "string", "description": "Optional short handle (e.g. 'researcher', 'tests'); auto-generated if omitted."},
+                "parent_handle": {"type": "string", "default": "coordinator", "description": "Handle of the delegating agent (woken when subagent reports back)."},
+                "swarm_id": {"type": "string", "description": "Optional swarm ID (defaults to active swarm, or auto-creates one)."},
+                "role": {"type": "string", "enum": ["worker", "verifier", "monitor"], "default": "worker"},
+                "owned_paths": {"type": "array", "items": {"type": "string"}},
+                "forbidden_paths": {"type": "array", "items": {"type": "string"}},
+                "verify_cmd": {"type": "string"},
+                "use_worktree": {"type": "boolean", "default": False},
+                "repo_root": {"type": "string"},
+                "base_branch": {"type": "string"},
+                "account_slot": {"type": "string", "description": "Optional Google account slot (e.g. 'u/0', 'u/1', 'u/2', 'u/3'); auto round-robin if omitted."},
+                "open_in_new_window": {"type": "boolean", "default": False, "description": "Open the subagent chat in a new Chrome window instead of a tab."},
+                "park_parent": {"type": "boolean", "default": False, "description": "Park parent_handle in WAITING state immediately until the subagent @mentions it."},
+            },
+        },
+    },
+    {
         "name": "swarm_read",
         "description": "Read unread posts from the shared swarm board as a specific @handle, claiming a lease.",
         "inputSchema": {
@@ -382,6 +410,20 @@ def _error_response(req_id: Any, code: int, message: str) -> dict[str, Any]:
     return {"jsonrpc": "2.0", "id": req_id, "error": {"code": code, "message": message}}
 
 
+def _int_arg(args: dict[str, Any], key: str, default: int) -> int:
+    val = args.get(key)
+    return default if (val is None or val == "") else int(val)
+
+
+def _bool_arg(args: dict[str, Any], key: str, default: bool) -> bool:
+    val = args.get(key)
+    if val is None or val == "":
+        return default
+    if isinstance(val, str):
+        return val.strip().lower() in ("1", "true", "yes", "on")
+    return bool(val)
+
+
 def _handle_tool_call(store: LoopStore, swarm_store: SwarmStore, name: str, args: dict[str, Any]) -> dict[str, Any]:
     try:
         if name == "start":
@@ -428,13 +470,30 @@ def _handle_tool_call(store: LoopStore, swarm_store: SwarmStore, name: str, args
             )
         elif name == "swarm_create":
             data = swarm_store.create_swarm(
-                title=args.get("title", ""),
-                goal=args.get("goal", ""),
+                title=args.get("title") or "",
+                goal=args.get("goal") or "",
                 workers=args.get("workers") or [],
-                repo_root=args.get("repo_root", ""),
-                base_branch=args.get("base_branch", ""),
+                repo_root=args.get("repo_root") or "",
+                base_branch=args.get("base_branch") or "",
                 account_slots=args.get("account_slots"),
-                use_worktrees=bool(args.get("use_worktrees", False)),
+                use_worktrees=_bool_arg(args, "use_worktrees", False),
+            )
+        elif name == "swarm_delegate":
+            data = swarm_store.delegate_subagent(
+                brief=args.get("brief") or "",
+                swarm_id=args.get("swarm_id"),
+                handle=args.get("handle") or "",
+                parent_handle=args.get("parent_handle") or "coordinator",
+                role=args.get("role") or "worker",
+                owned_paths=args.get("owned_paths"),
+                forbidden_paths=args.get("forbidden_paths"),
+                verify_cmd=args.get("verify_cmd") or "",
+                use_worktree=_bool_arg(args, "use_worktree", False),
+                repo_root=args.get("repo_root") or "",
+                base_branch=args.get("base_branch") or "",
+                account_slot=args.get("account_slot") or "",
+                open_in_new_window=_bool_arg(args, "open_in_new_window", False),
+                park_parent=_bool_arg(args, "park_parent", False),
             )
         elif name == "swarm_read":
             data = swarm_store.read_board(

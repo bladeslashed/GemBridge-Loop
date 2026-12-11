@@ -87,6 +87,7 @@
     const selectors = [
       'button[aria-label*="Send" i]',
       'button[aria-label*="Submit" i]',
+      'button[aria-label*="Kirim" i]',
       'button[data-test-id="send-button"]',
       "button.send-button"
     ];
@@ -97,12 +98,20 @@
         }
       }
     }
+    for (const icon of document.querySelectorAll('mat-icon[fonticon="send"], mat-icon[data-mat-icon-name="send"]')) {
+      const btn = icon.closest("button");
+      if (btn && isVisible(btn) && !btn.disabled && btn.getAttribute("aria-disabled") !== "true") {
+        return btn;
+      }
+    }
     return null;
   }
 
   function findStopButton() {
     const selectors = [
       'button[aria-label*="Stop" i]',
+      'button[aria-label*="Berhenti" i]',
+      'button[aria-label*="Hentikan" i]',
       'button[data-test-id="stop-button"]',
       "button.stop-button"
     ];
@@ -110,6 +119,10 @@
       for (const node of document.querySelectorAll(sel)) {
         if (isVisible(node)) return node;
       }
+    }
+    for (const icon of document.querySelectorAll('mat-icon[fonticon="stop"], mat-icon[data-mat-icon-name="stop"]')) {
+      const btn = icon.closest("button");
+      if (btn && isVisible(btn)) return btn;
     }
     return null;
   }
@@ -519,8 +532,10 @@
     }
     if (!composer) return { ok: false, reason: "Composer not ready" };
 
+    const parentHandle = payload.parentHandle || "coordinator";
     const lines = [
       `Use @gembridge-swarm and @Gembridge as @${payload.handle} (${payload.role || "worker"}) in swarm ${payload.swarmId} ("${payload.title || ""}").`,
+      `Delegated by: @${parentHandle}`,
       `Brief: ${payload.brief || payload.goal || ""}`
     ];
     if (payload.ownedPaths?.length) lines.push(`Owned files: ${payload.ownedPaths.join(", ")}`);
@@ -528,7 +543,7 @@
     if (payload.worktreePath) lines.push(`Worktree: ${payload.worktreePath} (branch ${payload.branch || ""})`);
     if (payload.verifyCmd) lines.push(`Verify command: ${payload.verifyCmd}`);
     lines.push(
-      `Start by calling swarm_read(swarm_id='${payload.swarmId}', handle='${payload.handle}'), complete your brief, post results with @mentions, and park when waiting.`
+      `Start by calling swarm_read(swarm_id='${payload.swarmId}', handle='${payload.handle}'). Complete your brief, then report back via swarm_post(swarm_id='${payload.swarmId}', handle='${payload.handle}', kind='verdict', body='@${parentHandle} ...', park=true) so @${parentHandle} wakes up automatically.`
     );
 
     sending = true;

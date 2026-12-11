@@ -6,6 +6,41 @@ let pollInFlight = false;
 let lastIconKey = "";
 const spawningInFlight = new Set(); // `${swarmId}:${handle}`
 const pendingSpawns = new Map(); // tabId -> spawn payload
+const lastReloadByTab = new Map();
+
+function normalizeChatPath(p) {
+  const raw = String(p || "").replace(/\/+$/, "");
+  return raw.replace(/^\/u\/0(?=\/)/, "") || "/";
+}
+
+function parseAccountSlot(pathname) {
+  const m = String(pathname || "").match(/^\/u\/(\d+)\//);
+  return m ? `u/${m[1]}` : "u/0";
+}
+
+async function loadPendingSpawns() {
+  try {
+    const raw = await chrome.storage.local.get(["swarmPendingSpawns"]);
+    const saved = raw.swarmPendingSpawns && typeof raw.swarmPendingSpawns === "object" ? raw.swarmPendingSpawns : {};
+    const now = Date.now();
+    for (const [k, v] of Object.entries(saved)) {
+      const tid = Number(k);
+      if (tid && v && (!v.createdAt || now - v.createdAt < 180000)) {
+        if (!pendingSpawns.has(tid)) pendingSpawns.set(tid, v);
+      }
+    }
+  } catch {}
+}
+
+async function persistPendingSpawns() {
+  try {
+    const obj = {};
+    for (const [tid, payload] of pendingSpawns.entries()) {
+      obj[String(tid)] = payload;
+    }
+    await chrome.storage.local.set({ swarmPendingSpawns: obj });
+  } catch {}
+}
 
 async function fetchBridge(path, method = "GET", body = null) {
   const payload = body ? JSON.stringify(body) : undefined;
@@ -249,44 +284,64 @@ async function getSwarmConfig() {
 }
 
 async function pollSwarmIfActive() {
+  await loadPendingSpawns();
   const stResp = await fetchBridge("/swarm/state", "GET");
   if (!stResp.ok || stResp.offline || !stResp.data?.swarm) return;
   const sw = stResp.data.swarm;
   if (sw.status !== "ACTIVE") return;
 
   const members = Array.isArray(stResp.data.members) ? stResp.data.members : [];
-  const { swarmBindings, slots } = await getSwarmConfig();
+  const { swarmBindings, slots: configuredSlots } = await getSwarmConfig();
 
   const tabs = await chrome.tabs.query({ url: "https://gemini.google.com/*" });
   const tabByPath = new Map();
+  const detectedSlotSet = new Set();
   for (const t of tabs) {
     if (!t.id || !t.url) continue;
     try {
-      const p = new URL(t.url).pathname;
-      if (!tabByPath.has(p)) tabByPath.set(p, t.id);
+      const rawPath = new URL(t.url).pathname;
+      detectedSlotSet.add(parseAccountSlot(rawPath));
+      const p = normalizeChatPath(rawPath);
+      const existing = tabByPath.get(p);
+      if (!existing || (existing.discarded && !t.discarded) || (!existing.active && t.active && !t.discarded)) {
+        tabByPath.set(p, t);
+      }
     } catch {}
   }
+  // Auto-discover all open account slots (u/0, u/1, u/2, u/3, ...) if user didn't explicitly pin multiple slots
+  const slots =
+    configuredSlots.length > 1
+      ? configuredSlots
+      : detectedSlotSet.size > 0
+        ? Array.from(detectedSlotSet).sort()
+        : configuredSlots;
 
   let spawnIdx = 0;
   for (const m of members) {
     const key = `${sw.swarm_id}:${m.handle}`;
-    // 1. Auto-spawn SPAWNING workers into fresh Gemini tabs round-robin across account slots
+    // 1. Auto-spawn SPAWNING workers/subagents into fresh Gemini chat tabs (or windows)
     if (m.status === "SPAWNING" && m.role !== "coordinator" && !m.chat_path) {
       if (spawningInFlight.has(key)) continue;
       spawningInFlight.add(key);
-      const slot = m.account_slot || slots[spawnIdx % slots.length] || "u/0";
+      const slot = (m.account_slot || "").trim() || slots[spawnIdx % slots.length] || "u/0";
       spawnIdx += 1;
+      const targetUrl = slot === "u/0" ? "https://gemini.google.com/app" : `https://gemini.google.com/${slot}/app`;
       try {
-        const created = await chrome.tabs.create({
-          url: `https://gemini.google.com/${slot}/app`,
-          active: false
-        });
-        if (created?.id) {
-          pendingSpawns.set(created.id, {
+        let createdTabId = null;
+        if (m.open_in_new_window) {
+          const win = await chrome.windows.create({ url: targetUrl, focused: false });
+          createdTabId = win?.tabs?.[0]?.id || null;
+        } else {
+          const created = await chrome.tabs.create({ url: targetUrl, active: false });
+          createdTabId = created?.id || null;
+        }
+        if (createdTabId) {
+          pendingSpawns.set(createdTabId, {
             swarmId: sw.swarm_id,
             title: sw.title,
             goal: sw.goal,
             handle: m.handle,
+            parentHandle: m.parent_handle || "coordinator",
             role: m.role,
             brief: m.brief,
             ownedPaths: m.owned_paths || [],
@@ -294,8 +349,10 @@ async function pollSwarmIfActive() {
             verifyCmd: m.verify_cmd || "",
             worktreePath: m.worktree_path || "",
             branch: m.branch || "",
-            accountSlot: slot
+            accountSlot: slot,
+            createdAt: Date.now()
           });
+          await persistPendingSpawns();
           setTimeout(() => spawningInFlight.delete(key), 60000);
         } else {
           spawningInFlight.delete(key);
@@ -308,15 +365,26 @@ async function pollSwarmIfActive() {
 
     // 2. Mention-driven wakeup ONLY for ACTIVE members (WAITING / BUSY / KILLED get zero nudges)
     if (m.status === "ACTIVE") {
-      let targetPath = m.chat_path || "";
+      let targetPath = m.chat_path ? normalizeChatPath(m.chat_path) : "";
       if (!targetPath) {
         const found = Object.entries(swarmBindings).find(
           ([, b]) => b?.enabled && b.handle === m.handle && (!b.swarmId || b.swarmId === sw.swarm_id)
         );
-        if (found) targetPath = found[0];
+        if (found) targetPath = normalizeChatPath(found[0]);
       }
-      const tabId = targetPath ? tabByPath.get(targetPath) : null;
-      if (!tabId) continue;
+      const tab = targetPath ? tabByPath.get(targetPath) : null;
+      if (!tab || !tab.id) continue;
+      const tabId = tab.id;
+      if (tab.discarded) {
+        const prev = lastReloadByTab.get(tabId) || 0;
+        if (Date.now() - prev > 60000) {
+          lastReloadByTab.set(tabId, Date.now());
+          try {
+            await chrome.tabs.reload(tabId);
+          } catch {}
+        }
+        continue;
+      }
 
       let res = await sendTabMessage(tabId, {
         type: "TRIGGER_SWARM_TICK",
@@ -353,23 +421,37 @@ chrome.runtime.onConnect.addListener((port) => {
 });
 
 chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
-  if (changeInfo.status === "complete" && tab?.url?.startsWith("https://gemini.google.com/")) {
+  const url = changeInfo.url || tab?.url || "";
+  if ((changeInfo.status === "complete" || changeInfo.url) && url.startsWith("https://gemini.google.com/")) {
     ensureAlarm();
     injectIntoTab(tabId).then(async () => {
+      await loadPendingSpawns();
       const pending = pendingSpawns.get(tabId);
-      if (pending) {
-        pendingSpawns.delete(tabId);
-        await sendTabMessage(tabId, { type: "SWARM_INIT", payload: pending });
+      if (pending && changeInfo.status === "complete") {
+        // Keep pending until SWARM_INIT succeeds so auth redirects don't drop it
+        let res = await sendTabMessage(tabId, { type: "SWARM_INIT", payload: pending });
+        if (res.missingReceiver) {
+          await injectIntoTab(tabId);
+          res = await sendTabMessage(tabId, { type: "SWARM_INIT", payload: pending });
+        }
+        if (res && res.ok) {
+          pendingSpawns.delete(tabId);
+          spawningInFlight.delete(`${pending.swarmId}:${pending.handle}`);
+          await persistPendingSpawns();
+        }
       }
     });
   }
 });
 
-chrome.tabs.onRemoved.addListener((tabId) => {
+chrome.tabs.onRemoved.addListener(async (tabId) => {
+  lastReloadByTab.delete(tabId);
+  await loadPendingSpawns();
   const pending = pendingSpawns.get(tabId);
   if (pending) {
     pendingSpawns.delete(tabId);
     spawningInFlight.delete(`${pending.swarmId}:${pending.handle}`);
+    await persistPendingSpawns();
   }
 });
 

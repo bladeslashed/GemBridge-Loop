@@ -201,6 +201,29 @@ class BridgeHandler(BaseHTTPRequestHandler):
             self._send_json(200, res)
             return
 
+        if route == "/swarm/delegate":
+            try:
+                res = self.swarm_store.delegate_subagent(
+                    brief=str(body.get("brief") or ""),
+                    swarm_id=body.get("swarm_id"),
+                    handle=str(body.get("handle") or ""),
+                    parent_handle=str(body.get("parent_handle") or "coordinator"),
+                    role=str(body.get("role") or "worker"),
+                    owned_paths=body.get("owned_paths"),
+                    forbidden_paths=body.get("forbidden_paths"),
+                    verify_cmd=str(body.get("verify_cmd") or ""),
+                    use_worktree=bool(body.get("use_worktree", False)),
+                    repo_root=str(body.get("repo_root") or ""),
+                    base_branch=str(body.get("base_branch") or ""),
+                    account_slot=str(body.get("account_slot") or ""),
+                    open_in_new_window=bool(body.get("open_in_new_window", False)),
+                    park_parent=bool(body.get("park_parent", False)),
+                )
+                self._send_json(200, res)
+            except Exception as exc:
+                self._send_json(400, {"ok": False, "error": str(exc)})
+            return
+
         if route == "/swarm/next":
             swarm_id = str(body.get("swarm_id") or "").strip()
             handle = str(body.get("handle") or "").strip()
@@ -267,6 +290,11 @@ class BridgeHandler(BaseHTTPRequestHandler):
         self._send_json(404, {"ok": False, "error": "Not found"})
 
 
+class ReuseThreadingHTTPServer(ThreadingHTTPServer):
+    allow_reuse_address = True
+    daemon_threads = True
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Run loopback HTTP bridge for gembridge-loop extension.")
     parser.add_argument("--port", type=int, default=DEFAULT_PORT)
@@ -280,7 +308,7 @@ def main() -> None:
 
     BoundHandler.store = store
     BoundHandler.swarm_store = swarm_store
-    server = ThreadingHTTPServer(("127.0.0.1", args.port), BoundHandler)
+    server = ReuseThreadingHTTPServer(("127.0.0.1", args.port), BoundHandler)
     print(f"[gembridge-loop] Bridge listening on http://127.0.0.1:{args.port} (DB: {store.db_path})", flush=True)
     try:
         server.serve_forever()

@@ -178,6 +178,8 @@ class SwarmStore:
                     branch TEXT NOT NULL DEFAULT '',
                     account_slot TEXT NOT NULL DEFAULT 'u/0',
                     chat_path TEXT NOT NULL DEFAULT '',
+                    parent_handle TEXT NOT NULL DEFAULT '',
+                    open_in_new_window INTEGER NOT NULL DEFAULT 0,
                     last_read_post_id INTEGER NOT NULL DEFAULT 0,
                     locked_until TEXT NOT NULL DEFAULT '',
                     created_at TEXT NOT NULL,
@@ -203,6 +205,14 @@ class SwarmStore:
                     ON swarm_posts(swarm_id, id DESC);
                 """
             )
+            for col_def in (
+                "parent_handle TEXT NOT NULL DEFAULT ''",
+                "open_in_new_window INTEGER NOT NULL DEFAULT 0",
+            ):
+                try:
+                    conn.execute(f"ALTER TABLE swarm_members ADD COLUMN {col_def}")
+                except sqlite3.OperationalError:
+                    pass
 
     @staticmethod
     def _member_to_dict(row: sqlite3.Row, max_post_id: int = 0) -> dict[str, Any]:
@@ -224,6 +234,8 @@ class SwarmStore:
             "branch": row["branch"],
             "account_slot": row["account_slot"],
             "chat_path": row["chat_path"],
+            "parent_handle": row["parent_handle"] if "parent_handle" in row.keys() else "",
+            "open_in_new_window": bool(row["open_in_new_window"]) if "open_in_new_window" in row.keys() else False,
             "last_read_post_id": int(row["last_read_post_id"] or 0),
             "unread_hint": max(0, int(max_post_id) - int(row["last_read_post_id"] or 0)),
             "locked_until": locked_until,
@@ -417,6 +429,210 @@ class SwarmStore:
             "Call swarm_park(handle='coordinator') to wait at zero token cost until a worker mentions @coordinator."
         )
         return state
+
+    def delegate_subagent(
+        self,
+        *,
+        brief: str,
+        swarm_id: str | None = None,
+        handle: str = "",
+        parent_handle: str = "coordinator",
+        role: str = "worker",
+        owned_paths: list[str] | None = None,
+        forbidden_paths: list[str] | None = None,
+        verify_cmd: str = "",
+        use_worktree: bool = False,
+        repo_root: str = "",
+        base_branch: str = "",
+        account_slot: str = "",
+        open_in_new_window: bool = False,
+        park_parent: bool = False,
+    ) -> dict[str, Any]:
+        """Dynamically delegate a subagent that the extension spawns by opening a new Gemini chat."""
+        brief_clean = (brief or "").strip()
+        if not brief_clean:
+            raise ValueError("brief is required to delegate a subagent")
+
+        parent = normalize_handle(parent_handle or "coordinator")
+        role_clean = (role or "worker").strip().lower()
+        if role_clean not in VALID_ROLES or role_clean == "coordinator":
+            role_clean = "worker"
+
+        owned = [str(p).strip() for p in (owned_paths or []) if str(p).strip()]
+        forbidden = [str(p).strip() for p in (forbidden_paths or []) if str(p).strip()]
+        verify_clean = (verify_cmd or "").strip()
+        now = _utc_now()
+
+        with self._connect() as conn:
+            srow = self._resolve_swarm_row(conn, swarm_id, active_only=(swarm_id is None))
+            if srow is not None and srow["status"] != "ACTIVE":
+                raise ValueError(f"Swarm '{srow['id']}' is {srow['status']}, cannot delegate new subagents.")
+
+            if srow is None:
+                # Auto-create a lightweight delegation swarm so any agent can delegate in 1 call
+                sid = f"sw_{secrets.token_hex(4)}"
+                repo_clean = (repo_root or "").strip() or os.environ.get("GEMBRIDGE_LOOP_DEFAULT_CWD", "").strip()
+                base_clean = (base_branch or "").strip()
+                slots = [account_slot.strip().strip("/")] if (account_slot or "").strip() else ["u/0"]
+                title_clean = f"Delegation: {brief_clean[:48]}"
+                conn.execute(
+                    """
+                    INSERT INTO swarms (
+                        id, title, goal, repo_root, base_branch, status, stop_reason,
+                        account_slots_json, stall_notified_at, created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, 'ACTIVE', '', ?, '', ?, ?)
+                    """,
+                    (sid, title_clean, brief_clean, repo_clean, base_clean, json.dumps(slots), now, now),
+                )
+                conn.execute(
+                    """
+                    INSERT INTO swarm_members (
+                        id, swarm_id, handle, role, status, brief, owned_paths_json,
+                        forbidden_paths_json, verify_cmd, worktree_path, branch,
+                        account_slot, chat_path, parent_handle, open_in_new_window,
+                        last_read_post_id, locked_until, created_at, updated_at
+                    ) VALUES (?, ?, ?, 'coordinator', 'ACTIVE', ?, '[]', '[]', '', ?, ?, ?, '', '', 0, 0, '', ?, ?)
+                    """,
+                    (
+                        f"sm_{secrets.token_hex(4)}",
+                        sid,
+                        parent,
+                        f"Parent coordinator for delegated subagents: {brief_clean[:120]}",
+                        repo_clean,
+                        base_clean,
+                        slots[0],
+                        now,
+                        now,
+                    ),
+                )
+                srow = conn.execute("SELECT * FROM swarms WHERE id = ?", (sid,)).fetchone()
+            else:
+                sid = srow["id"]
+                repo_clean = (repo_root or "").strip() or srow["repo_root"]
+                base_clean = (base_branch or "").strip() or srow["base_branch"]
+                # Ensure parent exists in roster so @parent wakeups work
+                prow = conn.execute(
+                    "SELECT id FROM swarm_members WHERE swarm_id = ? AND handle = ?",
+                    (sid, parent),
+                ).fetchone()
+                if prow is None:
+                    conn.execute(
+                        """
+                        INSERT INTO swarm_members (
+                            id, swarm_id, handle, role, status, brief, owned_paths_json,
+                            forbidden_paths_json, verify_cmd, worktree_path, branch,
+                            account_slot, chat_path, parent_handle, open_in_new_window,
+                            last_read_post_id, locked_until, created_at, updated_at
+                        ) VALUES (?, ?, ?, 'worker', 'ACTIVE', 'Delegating agent', '[]', '[]', '', ?, ?, 'u/0', '', '', 0, 0, '', ?, ?)
+                        """,
+                        (f"sm_{secrets.token_hex(4)}", sid, parent, repo_clean, base_clean, now, now),
+                    )
+
+            existing_handles = {
+                r["handle"]
+                for r in conn.execute("SELECT handle FROM swarm_members WHERE swarm_id = ?", (sid,)).fetchall()
+            }
+            if (handle or "").strip():
+                sub_handle = normalize_handle(handle)
+                if sub_handle in existing_handles:
+                    raise ValueError(f"Member @{sub_handle} already exists in swarm {sid}")
+            else:
+                sub_handle = f"sub-{role_clean}-{secrets.token_hex(2)}"
+                while sub_handle in existing_handles:
+                    sub_handle = f"sub-{role_clean}-{secrets.token_hex(2)}"
+
+            # Leave account_slot empty if not specified so extension can round-robin across all detected >2 accounts
+            slot_clean = (account_slot or "").strip().strip("/")
+            wt_path = ""
+            wt_branch = ""
+            wt_note = ""
+            if use_worktree and role_clean != "monitor" and repo_clean:
+                wt_path, wt_branch, wt_err = _try_create_worktree(repo_clean, sid, sub_handle, base_clean)
+                if wt_err:
+                    wt_note = f"Worktree skipped ({wt_err})"
+
+            member_id = f"sm_{secrets.token_hex(4)}"
+            conn.execute(
+                """
+                INSERT INTO swarm_members (
+                    id, swarm_id, handle, role, status, brief, owned_paths_json,
+                    forbidden_paths_json, verify_cmd, worktree_path, branch,
+                    account_slot, chat_path, parent_handle, open_in_new_window,
+                    last_read_post_id, locked_until, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, 'SPAWNING', ?, ?, ?, ?, ?, ?, ?, '', ?, ?, 0, '', ?, ?)
+                """,
+                (
+                    member_id,
+                    sid,
+                    sub_handle,
+                    role_clean,
+                    brief_clean,
+                    json.dumps(owned),
+                    json.dumps(forbidden),
+                    verify_clean,
+                    wt_path,
+                    wt_branch,
+                    slot_clean,
+                    parent,
+                    1 if open_in_new_window else 0,
+                    now,
+                    now,
+                ),
+            )
+
+            brief_lines = [f"@{sub_handle} (delegated by @{parent}, role={role_clean}) — Brief: {brief_clean}"]
+            if owned:
+                brief_lines.append(f"Owned: {', '.join(owned)}")
+            if forbidden:
+                brief_lines.append(f"Do not touch: {', '.join(forbidden)}")
+            if wt_path:
+                brief_lines.append(f"Worktree: {wt_path} (branch `{wt_branch}`)")
+            if verify_clean:
+                brief_lines.append(f"Verify: `{verify_clean}`")
+            if wt_note:
+                brief_lines.append(wt_note)
+            brief_lines.append(f"When finished, report results with @{parent} and park=true.")
+
+            cur = conn.execute(
+                """
+                INSERT INTO swarm_posts (swarm_id, author_handle, mentions_json, kind, body, created_at)
+                VALUES (?, ?, ?, 'brief', ?, ?)
+                """,
+                (sid, parent, json.dumps([sub_handle]), "\n".join(brief_lines), now),
+            )
+            post_id = int(cur.lastrowid)
+
+            if park_parent:
+                conn.execute(
+                    """
+                    UPDATE swarm_members
+                    SET status = 'WAITING', last_read_post_id = ?, locked_until = '', updated_at = ?
+                    WHERE swarm_id = ? AND handle = ? AND status != 'KILLED'
+                    """,
+                    (post_id, now, sid, parent),
+                )
+
+            conn.execute("UPDATE swarms SET updated_at = ?, stall_notified_at = '' WHERE id = ?", (now, sid))
+            sub_row = conn.execute("SELECT * FROM swarm_members WHERE id = ?", (member_id,)).fetchone()
+
+        sub_dict = self._member_to_dict(sub_row)
+        return {
+            "ok": True,
+            "swarm_id": sid,
+            "parent_handle": parent,
+            "subagent": sub_dict,
+            "post_id": post_id,
+            "parent_parked": bool(park_parent),
+            "directive": (
+                f"Delegated subagent @{sub_handle} in swarm '{sid}' (status=SPAWNING). "
+                "The Chrome extension will automatically open a new Gemini chat and deliver its brief. "
+                + (
+                    f"@{parent} is now parked (WAITING) until @{sub_handle} posts back mentioning @{parent}."
+                    if park_parent
+                    else f"Call swarm_park(swarm_id='{sid}', handle='{parent}') when ready to wait for @{sub_handle}."
+                )
+            ),
+        }
 
     def ack_spawn(
         self,
