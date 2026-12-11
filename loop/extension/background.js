@@ -186,11 +186,12 @@ async function nudgeBoundTabsIfReady() {
     const summaryStatus = loopsResp.data?.status || "IDLE";
     await updateActionVisual(summaryStatus, false, loops.length);
 
-    if (loops.length === 0) return;
-
     const bindings = await getBindings();
     const enabledEntries = Object.entries(bindings).filter(([, b]) => b && b.enabled);
     if (enabledEntries.length === 0) return;
+
+    const hasBoundLoopId = enabledEntries.some(([, b]) => Boolean(String(b.loopId || "").trim()));
+    if (loops.length === 0 && !hasBoundLoopId) return;
 
     const loopById = new Map(loops.map((l) => [l.loop_id, l]));
     const claimedIds = new Set(

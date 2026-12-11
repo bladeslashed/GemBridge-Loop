@@ -50,6 +50,10 @@ function shortChatId(pathname) {
   return m ? m[1].slice(0, 8) : String(pathname || "/").slice(0, 14);
 }
 
+function isRealChatPath(pathname) {
+  return /^\/(?:u\/\d+\/)?app\/[A-Za-z0-9_-]{6,}/.test(String(pathname || ""));
+}
+
 function setActionMsg(text) {
   const el = document.getElementById("actionMsg");
   if (el) el.textContent = text || "";
@@ -183,6 +187,7 @@ async function refresh() {
   }
 
   const isAttached = Boolean(thisBinding && thisBinding.enabled);
+  const realChat = onGemini && isRealChatPath(currentPath);
   if (isAttached) {
     toggleBtn.textContent = "Pause This Chat";
     toggleBtn.className = "secondary";
@@ -190,7 +195,12 @@ async function refresh() {
     toggleBtn.textContent = "Attach This Chat";
     toggleBtn.className = "primary";
   }
-  toggleBtn.disabled = !onGemini;
+  toggleBtn.disabled = !isAttached && !realChat;
+  if (onGemini && !realChat && !isAttached) {
+    setActionMsg("Send a message first (or mention @gembridge-loop to auto-attach).");
+  }
+  const nudgeBtn = document.getElementById("nudgeBtn");
+  if (nudgeBtn) nudgeBtn.disabled = !onGemini;
   stopBtn.disabled = !loopsResp.ok || loopsResp.offline || (cachedLoops.length === 0 && !thisBinding?.loopId);
   stopBtn.textContent = thisBinding?.loopId ? "Stop This Loop" : "Stop Loop";
 

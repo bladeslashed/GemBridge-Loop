@@ -13,6 +13,7 @@
 
   let bindings = {};
   let continuePrompt = "";
+  let lastPathname = window.location.pathname;
   let wasGenerating = false;
   let idleSince = 0;
   let lastSendAt = 0;
@@ -320,7 +321,9 @@
         .filter(([p, b]) => p !== currentPath && b && b.enabled && b.loopId)
         .map(([, b]) => String(b.loopId).trim())
     );
-    const unclaimed = loops.find((l) => !claimedByOthers.has(l.loop_id));
+    const unclaimed =
+      loops.find((l) => l.status === "ACTIVE" && !claimedByOthers.has(l.loop_id)) ||
+      loops.find((l) => !claimedByOthers.has(l.loop_id));
     if (unclaimed) {
       if (bindings[currentPath]?.enabled) {
         await saveThisBinding({
@@ -342,6 +345,12 @@
     if (tickRunning) return { ok: false, reason: "Already checking" };
     tickRunning = true;
     try {
+      if (window.location.pathname !== lastPathname) {
+        lastPathname = window.location.pathname;
+        wasGenerating = false;
+        idleSince = 0;
+        lastSendAt = 0;
+      }
       await tryCompleteAutoAttach();
       if (sending) return { ok: false, reason: "Already sending" };
 
