@@ -9,9 +9,12 @@
   const AUTO_ATTACH_WINDOW_MS = 30000;
   const SKILL_MENTION_RE = /@gembridge-loop\b/i;
   const SKILL_CHIP_RE = /^@?gembridge-loop$/i;
+  const SWARM_MENTION_RE = /@gembridge-swarm\b/i;
+  const SWARM_CHIP_RE = /^@?gembridge-swarm$/i;
   const TOAST_LABEL = "GemBridge Loop";
 
   let bindings = {};
+  let swarmBindings = {};
   let continuePrompt = "";
   let lastPathname = window.location.pathname;
   let wasGenerating = false;
@@ -20,6 +23,7 @@
   let sending = false;
   let tickRunning = false;
   let pendingAutoAttachUntil = 0;
+  let pendingSwarmAttachUntil = 0;
   let pollTimerId = null;
   let keepAlivePort = null;
   let keepAliveTimerId = null;
@@ -189,7 +193,13 @@
   }
 
   async function loadConfig() {
-    const data = await chrome.storage.local.get(["bindings", "enabled", "pinnedPath", "continuePrompt"]);
+    const data = await chrome.storage.local.get([
+      "bindings",
+      "swarmBindings",
+      "enabled",
+      "pinnedPath",
+      "continuePrompt"
+    ]);
     let b = data.bindings && typeof data.bindings === "object" ? { ...data.bindings } : {};
     if (Object.keys(b).length === 0 && data.enabled && data.pinnedPath) {
       b[String(data.pinnedPath)] = {
@@ -203,7 +213,24 @@
       } catch {}
     }
     bindings = b;
+    swarmBindings =
+      data.swarmBindings && typeof data.swarmBindings === "object" ? { ...data.swarmBindings } : {};
     continuePrompt = String(data.continuePrompt || "").trim();
+  }
+
+  async function saveSwarmBinding(chatPath, patch) {
+    const fresh = await chrome.storage.local.get(["swarmBindings"]);
+    const next =
+      fresh.swarmBindings && typeof fresh.swarmBindings === "object" ? { ...fresh.swarmBindings } : {};
+    if (patch === null) {
+      delete next[chatPath];
+    } else {
+      next[chatPath] = { ...(next[chatPath] || {}), ...patch };
+    }
+    swarmBindings = next;
+    try {
+      await chrome.storage.local.set({ swarmBindings: next });
+    } catch {}
   }
 
   async function saveThisBinding(patch) {
@@ -225,21 +252,29 @@
     return /^\/(?:u\/\d+\/)?app\/[A-Za-z0-9_-]{6,}/.test(String(p || ""));
   }
 
-  function composerMentionsSkill(composer) {
+  function composerMentionsPattern(composer, textRe, chipRe) {
     if (!composer) return false;
     const text =
       composer.tagName === "TEXTAREA"
         ? composer.value || ""
         : composer.innerText || composer.textContent || "";
-    if (SKILL_MENTION_RE.test(text)) return true;
+    if (textRe.test(text)) return true;
     if (composer.querySelectorAll) {
       for (const chip of composer.querySelectorAll(
         '[contenteditable="false"], [data-test-id*="mention" i], .mention'
       )) {
-        if (SKILL_CHIP_RE.test((chip.textContent || "").trim())) return true;
+        if (chipRe.test((chip.textContent || "").trim())) return true;
       }
     }
     return false;
+  }
+
+  function composerMentionsSkill(composer) {
+    return composerMentionsPattern(composer, SKILL_MENTION_RE, SKILL_CHIP_RE);
+  }
+
+  function composerMentionsSwarm(composer) {
+    return composerMentionsPattern(composer, SWARM_MENTION_RE, SWARM_CHIP_RE);
   }
 
   function showToast(message) {
@@ -289,12 +324,46 @@
     }
   }
 
+  async function tryCompleteSwarmCoordinatorAttach() {
+    if (!chrome.runtime?.id) return;
+    if (pendingSwarmAttachUntil <= Date.now()) return;
+    const currentPath = window.location.pathname;
+    if (!isRealChatPath(currentPath)) return;
+    pendingSwarmAttachUntil = 0;
+
+    await loadConfig();
+    const stResp = await bridgeRequest("/swarm/state", "GET");
+    const sw = stResp.ok && stResp.data?.swarm ? stResp.data.swarm : null;
+    const swarmId = sw && sw.status === "ACTIVE" ? sw.swarm_id : "";
+    await saveSwarmBinding(currentPath, {
+      swarmId,
+      handle: "coordinator",
+      enabled: true
+    });
+    if (swarmId) {
+      const m = currentPath.match(/^\/u\/(\d+)\//);
+      await bridgeRequest("/swarm/spawn-ack", "POST", {
+        swarm_id: swarmId,
+        handle: "coordinator",
+        chat_path: currentPath,
+        account_slot: m ? `u/${m[1]}` : "u/0"
+      });
+    }
+    showToast("Swarm @coordinator attached");
+  }
+
   function armAutoAttachIfTriggered() {
     if (!chrome.runtime?.id || sending) return;
     const composer = findComposer();
-    if (!composer || !composerMentionsSkill(composer)) return;
-    pendingAutoAttachUntil = Date.now() + AUTO_ATTACH_WINDOW_MS;
-    tryCompleteAutoAttach();
+    if (!composer) return;
+    if (composerMentionsSkill(composer)) {
+      pendingAutoAttachUntil = Date.now() + AUTO_ATTACH_WINDOW_MS;
+      tryCompleteAutoAttach();
+    }
+    if (composerMentionsSwarm(composer)) {
+      pendingSwarmAttachUntil = Date.now() + AUTO_ATTACH_WINDOW_MS;
+      tryCompleteSwarmCoordinatorAttach();
+    }
   }
 
   function getThisBinding() {
@@ -352,6 +421,7 @@
         lastSendAt = 0;
       }
       await tryCompleteAutoAttach();
+      await tryCompleteSwarmCoordinatorAttach();
       if (sending) return { ok: false, reason: "Already sending" };
 
       const binding = getThisBinding();
@@ -438,6 +508,97 @@
     loadConfig().catch(() => {});
   });
 
+  async function handleSwarmInit(payload) {
+    if (!payload || !payload.swarmId || !payload.handle) return { ok: false, reason: "Invalid payload" };
+    // Wait up to 15s for composer to render on newly opened Gemini tab
+    let composer = null;
+    for (let i = 0; i < 30; i++) {
+      composer = findComposer();
+      if (composer) break;
+      await new Promise((r) => setTimeout(r, 500));
+    }
+    if (!composer) return { ok: false, reason: "Composer not ready" };
+
+    const lines = [
+      `Use @gembridge-swarm and @Gembridge as @${payload.handle} (${payload.role || "worker"}) in swarm ${payload.swarmId} ("${payload.title || ""}").`,
+      `Brief: ${payload.brief || payload.goal || ""}`
+    ];
+    if (payload.ownedPaths?.length) lines.push(`Owned files: ${payload.ownedPaths.join(", ")}`);
+    if (payload.forbiddenPaths?.length) lines.push(`Do not touch: ${payload.forbiddenPaths.join(", ")}`);
+    if (payload.worktreePath) lines.push(`Worktree: ${payload.worktreePath} (branch ${payload.branch || ""})`);
+    if (payload.verifyCmd) lines.push(`Verify command: ${payload.verifyCmd}`);
+    lines.push(
+      `Start by calling swarm_read(swarm_id='${payload.swarmId}', handle='${payload.handle}'), complete your brief, post results with @mentions, and park when waiting.`
+    );
+
+    sending = true;
+    try {
+      const ok = await injectAndSend(lines.join("\n"));
+      if (!ok) return { ok: false, reason: "Failed to inject brief" };
+      lastSendAt = Date.now();
+      showToast(`Spawned @${payload.handle}`);
+    } finally {
+      sending = false;
+    }
+
+    // Wait up to 20s for URL to settle to /u/<slot>/app/<chatId>
+    let chatPath = window.location.pathname;
+    for (let i = 0; i < 40; i++) {
+      if (isRealChatPath(window.location.pathname)) {
+        chatPath = window.location.pathname;
+        break;
+      }
+      await new Promise((r) => setTimeout(r, 500));
+    }
+    await saveSwarmBinding(chatPath, {
+      swarmId: payload.swarmId,
+      handle: payload.handle,
+      enabled: true
+    });
+    await bridgeRequest("/swarm/spawn-ack", "POST", {
+      swarm_id: payload.swarmId,
+      handle: payload.handle,
+      chat_path: chatPath,
+      account_slot: payload.accountSlot || "u/0"
+    });
+    return { ok: true, chatPath };
+  }
+
+  async function handleSwarmTick(swarmId, handle) {
+    if (!chrome.runtime?.id || sending || tickRunning) return { ok: false, reason: "Busy" };
+    if (isGenerating()) {
+      wasGenerating = true;
+      idleSince = 0;
+      return { ok: false, reason: "Generating" };
+    }
+    if (Date.now() - lastSendAt < MIN_SEND_COOLDOWN_MS) return { ok: false, reason: "Cooldown" };
+    const composer = findComposer();
+    if (!composer || composerHasDraft(composer)) return { ok: false, reason: "Composer unavailable or has draft" };
+
+    sending = true;
+    try {
+      const resp = await bridgeRequest("/swarm/next", "POST", { swarm_id: swarmId, handle });
+      if (!resp.ok || resp.offline) return { ok: false, reason: "Bridge offline" };
+      const st = resp.data?.status || "WAITING";
+      if (st === "KILLED" || st === "DONE" || st === "STOPPED") {
+        await saveSwarmBinding(window.location.pathname, null);
+        showToast(`Swarm @${handle} ended (${st})`);
+        return { ok: false, reason: st };
+      }
+      if (resp.data?.should_send && resp.data?.prompt) {
+        const ok = await injectAndSend(resp.data.prompt);
+        if (ok) {
+          lastSendAt = Date.now();
+          idleSince = 0;
+          return { ok: true, reason: `Woke @${handle}` };
+        }
+      }
+      return { ok: false, reason: st };
+    } finally {
+      sending = false;
+    }
+  }
+
   chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
     if (msg && msg.type === "SEND_NOW") {
       loadConfig()
@@ -449,6 +610,14 @@
       loadConfig()
         .then(() => tick(false, true))
         .then((res) => sendResponse(res));
+      return true;
+    }
+    if (msg && msg.type === "SWARM_INIT") {
+      handleSwarmInit(msg.payload).then((res) => sendResponse(res));
+      return true;
+    }
+    if (msg && msg.type === "TRIGGER_SWARM_TICK") {
+      handleSwarmTick(msg.swarmId, msg.handle).then((res) => sendResponse(res));
       return true;
     }
     if (msg && msg.type === "GET_PAGE_INFO") {

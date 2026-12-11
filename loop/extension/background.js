@@ -4,6 +4,8 @@ const ACTIVE_COLOR = "#0ea5e9"; // Vivid Cyan-Blue for GemBridge
 
 let pollInFlight = false;
 let lastIconKey = "";
+const spawningInFlight = new Set(); // `${swarmId}:${handle}`
+const pendingSpawns = new Map(); // tabId -> spawn payload
 
 async function fetchBridge(path, method = "GET", body = null) {
   const payload = body ? JSON.stringify(body) : undefined;
@@ -237,6 +239,107 @@ async function nudgeBoundTabsIfReady() {
   }
 }
 
+async function getSwarmConfig() {
+  const raw = await chrome.storage.local.get(["swarmBindings", "swarmAccountSlots"]);
+  const swarmBindings =
+    raw.swarmBindings && typeof raw.swarmBindings === "object" ? { ...raw.swarmBindings } : {};
+  const rawSlots = Array.isArray(raw.swarmAccountSlots) ? raw.swarmAccountSlots : ["u/0"];
+  const slots = rawSlots.map((s) => String(s || "").trim().replace(/^\/+|\/+$/g, "")).filter(Boolean);
+  return { swarmBindings, slots: slots.length ? slots : ["u/0"] };
+}
+
+async function pollSwarmIfActive() {
+  const stResp = await fetchBridge("/swarm/state", "GET");
+  if (!stResp.ok || stResp.offline || !stResp.data?.swarm) return;
+  const sw = stResp.data.swarm;
+  if (sw.status !== "ACTIVE") return;
+
+  const members = Array.isArray(stResp.data.members) ? stResp.data.members : [];
+  const { swarmBindings, slots } = await getSwarmConfig();
+
+  const tabs = await chrome.tabs.query({ url: "https://gemini.google.com/*" });
+  const tabByPath = new Map();
+  for (const t of tabs) {
+    if (!t.id || !t.url) continue;
+    try {
+      const p = new URL(t.url).pathname;
+      if (!tabByPath.has(p)) tabByPath.set(p, t.id);
+    } catch {}
+  }
+
+  let spawnIdx = 0;
+  for (const m of members) {
+    const key = `${sw.swarm_id}:${m.handle}`;
+    // 1. Auto-spawn SPAWNING workers into fresh Gemini tabs round-robin across account slots
+    if (m.status === "SPAWNING" && m.role !== "coordinator" && !m.chat_path) {
+      if (spawningInFlight.has(key)) continue;
+      spawningInFlight.add(key);
+      const slot = m.account_slot || slots[spawnIdx % slots.length] || "u/0";
+      spawnIdx += 1;
+      try {
+        const created = await chrome.tabs.create({
+          url: `https://gemini.google.com/${slot}/app`,
+          active: false
+        });
+        if (created?.id) {
+          pendingSpawns.set(created.id, {
+            swarmId: sw.swarm_id,
+            title: sw.title,
+            goal: sw.goal,
+            handle: m.handle,
+            role: m.role,
+            brief: m.brief,
+            ownedPaths: m.owned_paths || [],
+            forbiddenPaths: m.forbidden_paths || [],
+            verifyCmd: m.verify_cmd || "",
+            worktreePath: m.worktree_path || "",
+            branch: m.branch || "",
+            accountSlot: slot
+          });
+          setTimeout(() => spawningInFlight.delete(key), 60000);
+        } else {
+          spawningInFlight.delete(key);
+        }
+      } catch {
+        spawningInFlight.delete(key);
+      }
+      continue;
+    }
+
+    // 2. Mention-driven wakeup ONLY for ACTIVE members (WAITING / BUSY / KILLED get zero nudges)
+    if (m.status === "ACTIVE") {
+      let targetPath = m.chat_path || "";
+      if (!targetPath) {
+        const found = Object.entries(swarmBindings).find(
+          ([, b]) => b?.enabled && b.handle === m.handle && (!b.swarmId || b.swarmId === sw.swarm_id)
+        );
+        if (found) targetPath = found[0];
+      }
+      const tabId = targetPath ? tabByPath.get(targetPath) : null;
+      if (!tabId) continue;
+
+      let res = await sendTabMessage(tabId, {
+        type: "TRIGGER_SWARM_TICK",
+        swarmId: sw.swarm_id,
+        handle: m.handle
+      });
+      if (res.missingReceiver) {
+        await injectIntoTab(tabId);
+        await sendTabMessage(tabId, {
+          type: "TRIGGER_SWARM_TICK",
+          swarmId: sw.swarm_id,
+          handle: m.handle
+        });
+      }
+    }
+  }
+}
+
+async function pollAll() {
+  await nudgeBoundTabsIfReady();
+  await pollSwarmIfActive();
+}
+
 chrome.runtime.onConnect.addListener((port) => {
   if (!port || port.name !== "loop-keepalive") return;
   ensureAlarm();
@@ -252,25 +355,39 @@ chrome.runtime.onConnect.addListener((port) => {
 chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
   if (changeInfo.status === "complete" && tab?.url?.startsWith("https://gemini.google.com/")) {
     ensureAlarm();
-    injectIntoTab(tabId);
+    injectIntoTab(tabId).then(async () => {
+      const pending = pendingSpawns.get(tabId);
+      if (pending) {
+        pendingSpawns.delete(tabId);
+        await sendTabMessage(tabId, { type: "SWARM_INIT", payload: pending });
+      }
+    });
+  }
+});
+
+chrome.tabs.onRemoved.addListener((tabId) => {
+  const pending = pendingSpawns.get(tabId);
+  if (pending) {
+    pendingSpawns.delete(tabId);
+    spawningInFlight.delete(`${pending.swarmId}:${pending.handle}`);
   }
 });
 
 chrome.runtime.onInstalled.addListener(() => {
   ensureAlarm();
   injectIntoOpenGeminiTabs();
-  nudgeBoundTabsIfReady();
+  pollAll();
 });
 
 chrome.runtime.onStartup.addListener(() => {
   ensureAlarm();
   injectIntoOpenGeminiTabs();
-  nudgeBoundTabsIfReady();
+  pollAll();
 });
 
 chrome.alarms.onAlarm.addListener((alarm) => {
   if (alarm?.name === ALARM_NAME) {
-    nudgeBoundTabsIfReady();
+    pollAll();
   }
 });
 
@@ -294,5 +411,5 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
 
 ensureAlarm();
 injectIntoOpenGeminiTabs();
-nudgeBoundTabsIfReady();
-setInterval(() => nudgeBoundTabsIfReady(), 6000);
+pollAll();
+setInterval(() => pollAll(), 6000);

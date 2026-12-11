@@ -6,10 +6,10 @@ A self-contained, zero-dependency persistent loop extension for [GemBridge](http
 
 | Component | Path | Purpose |
 | :--- | :--- | :--- |
-| **MCP Loop Server** | `server.py`, `loop_store.py` | Zero-dependency Python 3.11+ stdio MCP server backed by SQLite WAL (`loops.db`). Exposes `loop_start`, `loop_status`, `loop_checkpoint`, `loop_stop`, and `loop_list`. |
-| **CLI Controller** | `loop_ctl.py` | Command-line tool to start, inspect, list, or stop loops from your terminal. |
-| **Loopback HTTP Bridge** | `bridge_server.py`, `start-bridge.bat` | Local-only (`127.0.0.1:8799`) HTTP bridge reading the same `loops.db` for the browser extension. |
-| **Browser Auto-Continuation Extension** | `extension/` | Unpacked Chrome / Opera GX MV3 extension that watches your pinned `gemini.google.com` chat tab and automatically sends the continuation prompt ~3.5s after a turn finishes (while respecting `SLEEPING` and `BUSY` states). |
+| **MCP Loop & Swarm Server** | `server.py`, `loop_store.py`, `swarm_store.py` | Zero-dependency Python 3.11+ stdio MCP server backed by SQLite WAL (`loops.db`). Exposes `start/checkpoint/status/stop/list` and `swarm_create/read/post/park/kill/status/stop/list`. |
+| **CLI Controllers** | `loop_ctl.py`, `swarm_ctl.py` | Command-line tools to start, inspect, steer, list, or stop loops and swarms from your terminal. |
+| **Loopback HTTP Bridge & Swarm UI** | `bridge_server.py`, `swarm_ui.py`, `start-bridge.bat` | Local-only (`127.0.0.1:8799`) HTTP bridge for the Chrome extension plus a live **Swarm Board / Members / Graph Replay** web dashboard at `http://127.0.0.1:8799/swarm`. |
+| **Browser Auto-Continuation & Swarm Extension** | `extension/` | Unpacked Chrome / Opera GX MV3 extension (`v0.5.0`) supporting multiple concurrent loops across tabs/accounts AND auto-spawning / `@mention`-driven Agent Swarm tabs (round-robin across `u/0`, `u/1`). |
 | **Native Rust DB Viewer** | `loop-viewer/` | Native `eframe`/`egui` desktop app with statically bundled SQLite (`rusqlite`) to inspect loops, criteria, scratchpads, iteration history, run read-only SQL queries, clear sleep/leases, or stop individual loops. Also supports querying a `gemini-mcp-gateway` Cloud endpoint via `~/.gemini-mcp/config.json`. |
 | **Gemini Skill** | `skill/SKILL.md` | Ready-to-import `gembridge-loop` skill instructing the agent how to start, resume, checkpoint, and sleep loops cleanly. |
 

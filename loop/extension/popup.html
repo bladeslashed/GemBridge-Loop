@@ -156,6 +156,26 @@
     <div id="bindingsList"></div>
   </div>
 
+  <div class="card" id="swarmCard">
+    <div class="section-title">
+      <span>Agent Swarm</span>
+      <span id="swarmStatusBadge" class="muted">IDLE</span>
+    </div>
+    <div id="swarmInfo" class="muted">No active swarm.</div>
+    <div class="row">
+      <button id="openSwarmBtn" class="secondary">Open Swarm Board</button>
+      <button id="stopSwarmBtn" class="danger" style="display:none;">Stop Swarm</button>
+    </div>
+    <details style="margin-top:8px;">
+      <summary>Swarm Account Slots</summary>
+      <label for="swarmSlots">Round-robin Gemini accounts (comma-separated)</label>
+      <input id="swarmSlots" type="text" placeholder="u/0, u/1" style="width:100%;box-sizing:border-box;margin-top:4px;padding:6px 8px;border-radius:6px;border:1px solid #2c313c;background:#14161a;color:#e8eaed;font-size:12px;" />
+      <div class="row">
+        <button id="saveSlotsBtn" class="secondary">Save Slots</button>
+      </div>
+    </details>
+  </div>
+
   <div class="card">
     <details id="promptDetails">
       <summary>Loop Message</summary>
