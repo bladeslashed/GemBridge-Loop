@@ -247,6 +247,19 @@ def test_bridge_multi_loop_endpoints() -> None:
             assert n2["should_send"] is False
             assert n2["status"] == "SLEEPING"
 
+            # Put l1 to sleep via POST /sleep (e.g. 5-hour quota cooldown)
+            sl = req("/sleep", "POST", {"loop_id": l1, "sleep_minutes": 45, "reason": "5h quota"})
+            assert sl["ok"] is True
+            assert sl["status"] == "SLEEPING"
+            n1_sleeping = req("/next", "POST", {"loop_id": l1})
+            assert n1_sleeping["should_send"] is False
+            assert n1_sleeping["status"] == "SLEEPING"
+
+            # Manual force wake on /next clears sleep and sends immediately
+            n1_forced = req("/next", "POST", {"loop_id": l1, "force": True})
+            assert n1_forced["should_send"] is True
+            assert n1_forced["status"] == "ACTIVE"
+
             # Stopping l1 leaves l2 untouched
             st_stop = req("/stop", "POST", {"loop_id": l1, "reason": "done alpha"})
             assert st_stop["status"] == "STOPPED"

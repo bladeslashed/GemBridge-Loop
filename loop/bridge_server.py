@@ -138,10 +138,15 @@ class BridgeHandler(BaseHTTPRequestHandler):
 
         if route == "/next":
             req_loop_id = str(body.get("loop_id") or "").strip() or None
+            force_wake = bool(body.get("force", False))
             # Peek without claiming lease (the agent itself claims lease on loop__status)
             st = self.store.get_status(loop_id=req_loop_id, claim_lease_sec=0)
             status = st.get("status", "IDLE")
             actual_loop_id = str(st.get("loop_id") or req_loop_id or "")
+            if force_wake and status == "SLEEPING" and actual_loop_id:
+                self.store.clear_sleep(loop_id=actual_loop_id)
+                st = self.store.get_status(loop_id=actual_loop_id, claim_lease_sec=0)
+                status = st.get("status", "IDLE")
             if status == "ACTIVE":
                 prompt = format_continue_prompt(
                     str(body.get("prompt") or ""),
@@ -176,6 +181,17 @@ class BridgeHandler(BaseHTTPRequestHandler):
                         "locked_until": st.get("locked_until", ""),
                     },
                 )
+            return
+
+        if route == "/sleep":
+            req_loop_id = str(body.get("loop_id") or "").strip() or None
+            try:
+                mins = int(body.get("sleep_minutes") or 15)
+            except (TypeError, ValueError):
+                mins = 15
+            reason = str(body.get("reason") or "Rate-limit / quota cooldown")
+            res = self.store.sleep_loop(loop_id=req_loop_id, sleep_minutes=mins, reason=reason)
+            self._send_json(200, res)
             return
 
         if route == "/stop":

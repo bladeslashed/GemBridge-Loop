@@ -593,6 +593,47 @@ class LoopStore:
                 )
             return data
 
+    def sleep_loop(
+        self,
+        *,
+        loop_id: str | None = None,
+        sleep_minutes: int = 15,
+        reason: str = "",
+    ) -> dict[str, Any]:
+        mins = max(1, min(int(sleep_minutes or 15), 720))
+        now = _utc_now()
+        until = _utc_after(mins * 60)
+        with self._connect() as conn:
+            row = self._resolve_loop_row(conn, loop_id, active_only=(loop_id is None))
+            if row is None or row["status"] != "ACTIVE":
+                return {"ok": False, "status": row["status"] if row else "NOT_FOUND"}
+            conn.execute(
+                "UPDATE loops SET sleep_until = ?, locked_until = '', updated_at = ? WHERE id = ?",
+                (until, now, row["id"]),
+            )
+            updated = conn.execute("SELECT * FROM loops WHERE id = ?", (row["id"],)).fetchone()
+        data = self._row_to_dict(updated)
+        data["ok"] = True
+        data["status"] = "SLEEPING"
+        data["sleep_minutes"] = mins
+        data["sleep_reason"] = (reason or "").strip()
+        return data
+
+    def clear_sleep(self, *, loop_id: str | None = None) -> dict[str, Any]:
+        now = _utc_now()
+        with self._connect() as conn:
+            row = self._resolve_loop_row(conn, loop_id, active_only=(loop_id is None))
+            if row is None:
+                return {"ok": False, "status": "NOT_FOUND"}
+            conn.execute(
+                "UPDATE loops SET sleep_until = '', locked_until = '', updated_at = ? WHERE id = ?",
+                (now, row["id"]),
+            )
+            updated = conn.execute("SELECT * FROM loops WHERE id = ?", (row["id"],)).fetchone()
+        data = self._row_to_dict(updated)
+        data["ok"] = True
+        return data
+
     def stop_loop(self, *, loop_id: str | None = None, reason: str = "Stopped by user") -> dict[str, Any]:
         now = _utc_now()
         reason_clean = (reason or "Stopped by user").strip()

@@ -251,7 +251,7 @@ def _error_response(req_id: Any, code: int, message: str) -> dict[str, Any]:
 
 def _int_arg(args: dict[str, Any], key: str, default: int) -> int:
     val = args.get(key)
-    return default if val is None else int(val)
+    return default if (val is None or val == "") else int(val)
 
 
 def _bool_arg(args: dict[str, Any], key: str, default: bool) -> bool:

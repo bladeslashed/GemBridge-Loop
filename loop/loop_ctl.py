@@ -30,6 +30,14 @@ def main() -> None:
     p_stop_all = sub.add_parser("stop-all", help="Stop all active loops")
     p_stop_all.add_argument("--reason", default="Stopped all loops via CLI")
 
+    p_sleep = sub.add_parser("sleep", help="Put a loop to sleep for N minutes")
+    p_sleep.add_argument("minutes", type=int)
+    p_sleep.add_argument("--id", dest="loop_id", default=None)
+    p_sleep.add_argument("--reason", default="Paused via CLI")
+
+    p_wake = sub.add_parser("wake", help="Clear sleep/lease on a loop immediately")
+    p_wake.add_argument("loop_id", nargs="?")
+
     p_goal = sub.add_parser("start-goal", help="Start a goal-based loop")
     p_goal.add_argument("--title", default="")
     p_goal.add_argument("--goal", required=True)
@@ -57,6 +65,10 @@ def main() -> None:
         res = store.stop_loop(loop_id=args.loop_id, reason=args.reason)
     elif args.cmd == "stop-all":
         res = store.stop_all(reason=args.reason)
+    elif args.cmd == "sleep":
+        res = store.sleep_loop(loop_id=args.loop_id, sleep_minutes=args.minutes, reason=args.reason)
+    elif args.cmd == "wake":
+        res = store.clear_sleep(loop_id=args.loop_id)
     elif args.cmd == "start-goal":
         res = store.start_loop(
             mode="goal",

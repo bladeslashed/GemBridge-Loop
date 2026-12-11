@@ -10,6 +10,9 @@
   const SKILL_MENTION_RE = /@gembridge-loop\b/i;
   const SKILL_CHIP_RE = /^@?gembridge-loop$/i;
   const TOAST_LABEL = "GemBridge Loop";
+  const QUOTA_LIMIT_RE =
+    /(?:you(?:'ve| have)?\s+(?:reached|hit)\s+your\s+[^.\n]{0,40}limit|usage\s+limit|message\s+limit|rate\s+limit|quota\s+(?:exceeded|reached)|limit\s+(?:reached|resets?)|too\s+many\s+requests|try\s+again\s+(?:in\s+\d+|at\s+\d+|after\s+\d+)|mencapai\s+batas|batas\s+penggunaan|coba\s+lagi\s+(?:dalam\s+\d+|pukul\s+\d+))/i;
+  const NO_PROGRESS_BACKOFF_MIN = [1, 15, 30, 60];
 
   let bindings = {};
   let continuePrompt = "";
@@ -20,6 +23,11 @@
   let sending = false;
   let tickRunning = false;
   let pendingAutoAttachUntil = 0;
+  let lastSentLoopId = "";
+  let lastSentIteration = -1;
+  let consecutiveNoProgress = 0;
+  let localCooldownUntil = 0;
+  let handledQuotaSignature = "";
   let pollTimerId = null;
   let keepAlivePort = null;
   let keepAliveTimerId = null;
@@ -122,6 +130,90 @@
     if (!composer) return false;
     const txt = (composer.tagName === "TEXTAREA" ? composer.value : composer.textContent || "").trim();
     return txt.length > 0;
+  }
+
+  function parseResetDelayMinutes(text) {
+    const s = String(text || "");
+    // 1. Relative duration: e.g. "in 4 hours 15 minutes", "in 45 min", "dalam 3 jam 20 menit"
+    const relRe =
+      /(?:in|dalam)\s+(?:(\d{1,2})\s*(?:hours?|hrs?|h|jam))?(?:\s*(?:and|dan)?\s*(\d{1,3})\s*(?:minutes?|mins?|m|menit))?/i;
+    const rel = s.match(relRe);
+    if (rel && (rel[1] || rel[2])) {
+      const mins = (Number(rel[1] || 0) * 60) + Number(rel[2] || 0);
+      if (mins >= 1 && mins <= 360) {
+        return Math.min(360, Math.max(5, mins + 2));
+      }
+    }
+
+    // 2. Clock time: e.g. "resets at 6:30 PM", "until 18:15", "after 5:00 PM", "pukul 18.15"
+    const clockRe =
+      /(?:at|until|after|pukul)\s+(\d{1,2})(?:[:.](\d{2}))?\s*(am|pm)?\b/i;
+    const clk = s.match(clockRe);
+    if (clk) {
+      let hr = Number(clk[1]);
+      const mn = Number(clk[2] || 0);
+      const ampm = (clk[3] || "").toLowerCase();
+      if (ampm === "pm" && hr < 12) hr += 12;
+      if (ampm === "am" && hr === 12) hr = 0;
+      if (hr >= 0 && hr <= 23 && mn >= 0 && mn <= 59) {
+        const now = new Date();
+        const target = new Date(now.getTime());
+        target.setHours(hr, mn, 0, 0);
+        if (target.getTime() <= now.getTime() + 60000) {
+          target.setDate(target.getDate() + 1);
+        }
+        const diffMin = Math.ceil((target.getTime() - now.getTime()) / 60000);
+        if (diffMin >= 2 && diffMin <= 360) {
+          return Math.min(360, diffMin + 2);
+        }
+      }
+    }
+    return 0;
+  }
+
+  function detectQuotaLimit() {
+    // Check visible banners, alerts, snackbars, dialogs
+    const bannerSelectors = [
+      '[role="alert"]',
+      "mat-snack-bar-container",
+      ".cdk-overlay-container [role=\"dialog\"]",
+      '[data-test-id*="limit" i]',
+      '[data-test-id*="quota" i]',
+      '[data-test-id*="error" i]',
+      "message-content.error"
+    ];
+    for (const sel of bannerSelectors) {
+      for (const node of document.querySelectorAll(sel)) {
+        if (!isVisible(node)) continue;
+        const txt = (node.innerText || node.textContent || "").trim();
+        if (txt && txt.length <= 600 && QUOTA_LIMIT_RE.test(txt)) {
+          return {
+            detected: true,
+            text: txt,
+            minutes: parseResetDelayMinutes(txt),
+            signature: `banner:${txt.slice(0, 80)}`
+          };
+        }
+      }
+    }
+
+    // Check only the very last model-response, and only if short plain text (no code blocks)
+    const responses = document.querySelectorAll("model-response");
+    if (responses.length > 0) {
+      const last = responses[responses.length - 1];
+      if (isVisible(last) && !last.querySelector("pre, code")) {
+        const txt = (last.innerText || last.textContent || "").trim();
+        if (txt && txt.length <= 450 && QUOTA_LIMIT_RE.test(txt)) {
+          return {
+            detected: true,
+            text: txt,
+            minutes: parseResetDelayMinutes(txt),
+            signature: `resp:${responses.length}:${txt.slice(0, 80)}`
+          };
+        }
+      }
+    }
+    return { detected: false, text: "", minutes: 0, signature: "" };
   }
 
   async function injectAndSend(text) {
@@ -363,6 +455,11 @@
         wasGenerating = false;
         idleSince = 0;
         lastSendAt = 0;
+        lastSentLoopId = "";
+        lastSentIteration = -1;
+        consecutiveNoProgress = 0;
+        localCooldownUntil = 0;
+        handledQuotaSignature = "";
       }
       await tryCompleteAutoAttach();
       if (sending) return { ok: false, reason: "Already sending" };
@@ -372,12 +469,22 @@
         return { ok: false, reason: "Not attached" };
       }
 
+      if (force) {
+        consecutiveNoProgress = 0;
+        localCooldownUntil = 0;
+        handledQuotaSignature = "";
+      }
+
       const gen = isGenerating();
       const now = Date.now();
       if (gen) {
         wasGenerating = true;
         idleSince = 0;
         return { ok: false, reason: "Gemini is currently generating" };
+      }
+      if (!force && localCooldownUntil > now) {
+        const remSec = Math.ceil((localCooldownUntil - now) / 1000);
+        return { ok: false, reason: `Rate-limit cooldown (${remSec}s)` };
       }
       if (wasGenerating || idleSince === 0) {
         wasGenerating = false;
@@ -408,11 +515,35 @@
         return { ok: false, reason: "Waiting for an unclaimed active loop" };
       }
 
+      // Layer 1: Detect Gemini 5-hour / usage-limit banner or error response before spamming
+      // (Skip a stale historical signature we already slept through so post-reset probe can run)
+      if (!force) {
+        const quota = detectQuotaLimit();
+        if (quota.detected && quota.signature !== handledQuotaSignature) {
+          handledQuotaSignature = quota.signature;
+          const sleepMin =
+            quota.minutes ||
+            NO_PROGRESS_BACKOFF_MIN[Math.min(consecutiveNoProgress + 1, NO_PROGRESS_BACKOFF_MIN.length - 1)];
+          consecutiveNoProgress += 1;
+          localCooldownUntil = Date.now() + sleepMin * 60 * 1000;
+          if (targetLoopId) {
+            await bridgeRequest("/sleep", "POST", {
+              loop_id: targetLoopId,
+              sleep_minutes: sleepMin,
+              reason: `Gemini quota limit detected: ${quota.text.slice(0, 120)}`
+            });
+          }
+          showToast(`Gemini limit detected — sleeping ${sleepMin}m`);
+          return { ok: false, reason: `Gemini limit detected (sleeping ${sleepMin}m)` };
+        }
+      }
+
       sending = true;
       try {
         const body = {};
         if (targetLoopId) body.loop_id = targetLoopId;
         if (continuePrompt) body.prompt = continuePrompt;
+        if (force) body.force = true;
 
         const resp = await bridgeRequest("/next", "POST", body);
         if (!resp.ok || resp.offline) {
@@ -434,6 +565,28 @@
 
         const promptText = resp.data?.prompt || "";
         if (resp.data && resp.data.should_send && promptText) {
+          const respLoopId = String(resp.data.loop_id || targetLoopId || "");
+          const respIter = Number(resp.data.iteration ?? -1);
+
+          // Layer 2: Stalled-iteration backoff (handles silent 5-hr quota walls or dropped turns)
+          if (!force && respLoopId && respLoopId === lastSentLoopId && respIter === lastSentIteration) {
+            consecutiveNoProgress += 1;
+            const idx = Math.min(consecutiveNoProgress - 1, NO_PROGRESS_BACKOFF_MIN.length - 1);
+            const backoffMin = NO_PROGRESS_BACKOFF_MIN[idx];
+            localCooldownUntil = Date.now() + backoffMin * 60 * 1000;
+            if (consecutiveNoProgress >= 2) {
+              await bridgeRequest("/sleep", "POST", {
+                loop_id: respLoopId,
+                sleep_minutes: backoffMin,
+                reason: `No iteration progress after ${consecutiveNoProgress} sends (possible 5h limit)`
+              });
+              showToast(`No progress — sleeping ${backoffMin}m (possible limit)`);
+              return { ok: false, reason: `No progress — sleeping ${backoffMin}m` };
+            }
+          } else {
+            consecutiveNoProgress = 0;
+          }
+
           if (window.location.pathname !== tickPath) {
             return { ok: false, reason: "Navigated away before send" };
           }
@@ -441,7 +594,9 @@
           if (ok) {
             lastSendAt = Date.now();
             idleSince = 0;
-            return { ok: true, reason: `Sent continuation for ${resp.data.loop_id || "active loop"}` };
+            lastSentLoopId = respLoopId;
+            lastSentIteration = respIter;
+            return { ok: true, reason: `Sent continuation for ${respLoopId || "active loop"}` };
           }
           return { ok: false, reason: "Failed to inject prompt" };
         }
