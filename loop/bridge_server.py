@@ -22,6 +22,14 @@ DEFAULT_CONTINUE_PROMPT = "Use @gembridge-loop and @Gembridge to continue my act
 DEFAULT_TARGETED_PROMPT = "Use @gembridge-loop and @Gembridge to continue loop {loop_id}."
 
 
+def _as_bool(val: Any, default: bool = False) -> bool:
+    if val is None or val == "":
+        return default
+    if isinstance(val, str):
+        return val.strip().lower() in ("1", "true", "yes", "on")
+    return bool(val)
+
+
 def format_continue_prompt(custom_prompt: str, loop_id: str, targeted: bool) -> str:
     base = (custom_prompt or "").strip()
     lid = (loop_id or "").strip()
@@ -138,7 +146,7 @@ class BridgeHandler(BaseHTTPRequestHandler):
 
         if route == "/next":
             req_loop_id = str(body.get("loop_id") or "").strip() or None
-            force_wake = bool(body.get("force", False))
+            force_wake = _as_bool(body.get("force"), False)
             # Peek without claiming lease (the agent itself claims lease on loop__status)
             st = self.store.get_status(loop_id=req_loop_id, claim_lease_sec=0)
             status = st.get("status", "IDLE")
@@ -197,7 +205,7 @@ class BridgeHandler(BaseHTTPRequestHandler):
         if route == "/stop":
             reason = str(body.get("reason") or "Stopped from Chrome extension")
             req_loop_id = str(body.get("loop_id") or "").strip() or None
-            stop_all = bool(body.get("stop_all", False))
+            stop_all = _as_bool(body.get("stop_all"), False)
             if req_loop_id and not stop_all:
                 res = self.store.stop_loop(loop_id=req_loop_id, reason=reason)
             else:

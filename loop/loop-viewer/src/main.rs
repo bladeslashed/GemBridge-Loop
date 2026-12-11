@@ -311,7 +311,7 @@ fn sqlite_wake_loop(db_path: &str, loop_id: &str) -> Result<(), String> {
     let conn = Connection::open(db_path).map_err(|e| format!("Open DB failed: {e}"))?;
     let _ = conn.busy_timeout(Duration::from_secs(5));
     conn.execute(
-        "UPDATE loops SET sleep_until = '', locked_until = '', updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now') WHERE id = ?1",
+        "UPDATE loops SET sleep_until = '', locked_until = '', updated_at = strftime('%Y-%m-%dT%H:%M:%S+00:00', 'now') WHERE id = ?1",
         [loop_id],
     )
     .map_err(|e| format!("Update failed: {e}"))?;
@@ -322,7 +322,7 @@ fn sqlite_stop_loop(db_path: &str, loop_id: &str) -> Result<(), String> {
     let conn = Connection::open(db_path).map_err(|e| format!("Open DB failed: {e}"))?;
     let _ = conn.busy_timeout(Duration::from_secs(5));
     conn.execute(
-        "UPDATE loops SET status = 'STOPPED', stop_reason = 'Stopped from Loop Viewer', sleep_until = '', locked_until = '', updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now') WHERE id = ?1",
+        "UPDATE loops SET status = 'STOPPED', stop_reason = 'Stopped from Loop Viewer', sleep_until = '', locked_until = '', updated_at = strftime('%Y-%m-%dT%H:%M:%S+00:00', 'now') WHERE id = ?1",
         [loop_id],
     )
     .map_err(|e| format!("Stop failed: {e}"))?;

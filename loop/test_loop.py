@@ -334,6 +334,46 @@ def test_run_verify_false_blocks_stale_done() -> None:
         assert cp3["status"] == "DONE"
 
 
+def test_string_coercion_and_concurrent_verify() -> None:
+    import concurrent.futures
+    from server import _handle_tool_call
+
+    with tempfile.TemporaryDirectory() as tmp:
+        store = LoopStore(Path(tmp) / "coerce.db")
+        # Single-string criteria + empty max_iterations must not split into chars or crash
+        r1 = _handle_tool_call(
+            store,
+            "start",
+            {"mode": "goal", "goal": "Single string criteria", "criteria": "finish task", "max_iterations": "", "cwd": tmp},
+        )
+        assert r1["isError"] is False
+        d1 = json.loads(r1["content"][0]["text"])
+        assert d1["remaining_criteria"] == ["finish task"]
+        lid1 = d1["loop_id"]
+
+        # String "false" for stop_all must NOT stop all loops
+        lid2 = store.start_loop(mode="open", title="Keep Alive", cwd=tmp)["loop_id"]
+        r_stop = _handle_tool_call(store, "stop", {"loop_id": lid1, "stop_all": "false", "reason": "just one"})
+        assert r_stop["isError"] is False
+        assert store.get_status(loop_id=lid2, claim_lease_sec=0)["status"] == "ACTIVE"
+
+        # Concurrent verify_cmd checkpoint while another loop writes must not hit SQLITE_BUSY_SNAPSHOT
+        lid3 = store.start_loop(
+            mode="goal",
+            goal="Slow verify",
+            criteria=["ok"],
+            verify_cmd="python -c \"import time; time.sleep(0.3); print('ok')\"" if sys.platform != "win32" else "Start-Sleep -Milliseconds 300; Write-Output ok",
+            cwd=tmp,
+        )["loop_id"]
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as ex:
+            f_verify = ex.submit(store.checkpoint_loop, loop_id=lid3, summary="v", completed_criteria=["ok"], run_verify=True)
+            f_other = ex.submit(store.checkpoint_loop, loop_id=lid2, summary="concurrent write")
+            res_v = f_verify.result()
+            res_o = f_other.result()
+        assert res_v["status"] == "DONE", f"Expected DONE, got {res_v}"
+        assert res_o["ok"] is True
+
+
 if __name__ == "__main__":
     test_goal_mode_and_resume()
     test_open_mode_unlimited_and_stop()
@@ -342,4 +382,5 @@ if __name__ == "__main__":
     test_bridge_multi_loop_endpoints()
     test_atomic_lease_and_null_mcp_args()
     test_run_verify_false_blocks_stale_done()
+    test_string_coercion_and_concurrent_verify()
     print("ALL TESTS PASSED")

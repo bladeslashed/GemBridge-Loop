@@ -16,7 +16,9 @@
 
   let bindings = {};
   let continuePrompt = "";
-  let lastPathname = window.location.pathname;
+  let lastPathname = normalizeChatPath(window.location.pathname);
+  let initialUserQueryCount = document.querySelectorAll("user-query").length;
+  let lastUserSubmitAt = 0;
   let wasGenerating = false;
   let idleSince = 0;
   let lastSendAt = 0;
@@ -27,6 +29,7 @@
   let lastSentIteration = -1;
   let consecutiveNoProgress = 0;
   let localCooldownUntil = 0;
+  let cooldownBackedByBridge = false;
   let handledQuotaSignature = "";
   let pollTimerId = null;
   let keepAlivePort = null;
@@ -91,6 +94,7 @@
     const selectors = [
       'button[aria-label*="Send" i]',
       'button[aria-label*="Submit" i]',
+      'button[aria-label*="Kirim" i]',
       'button[data-test-id="send-button"]',
       "button.send-button"
     ];
@@ -101,12 +105,20 @@
         }
       }
     }
+    for (const icon of document.querySelectorAll('mat-icon[fonticon="send"], mat-icon[data-mat-icon-name="send"]')) {
+      const btn = icon.closest("button");
+      if (btn && isVisible(btn) && !btn.disabled && btn.getAttribute("aria-disabled") !== "true") {
+        return btn;
+      }
+    }
     return null;
   }
 
   function findStopButton() {
     const selectors = [
       'button[aria-label*="Stop" i]',
+      'button[aria-label*="Berhenti" i]',
+      'button[aria-label*="Hentikan" i]',
       'button[data-test-id="stop-button"]',
       "button.stop-button"
     ];
@@ -114,6 +126,10 @@
       for (const node of document.querySelectorAll(sel)) {
         if (isVisible(node)) return node;
       }
+    }
+    for (const icon of document.querySelectorAll('mat-icon[fonticon="stop"], mat-icon[data-mat-icon-name="stop"]')) {
+      const btn = icon.closest("button");
+      if (btn && isVisible(btn)) return btn;
     }
     return null;
   }
@@ -289,11 +305,26 @@
     return resp;
   }
 
+  function mergeBindingEntry(prev, next) {
+    if (!prev) return next;
+    if (!next) return prev;
+    const prevBound = Boolean(prev.enabled && String(prev.loopId || "").trim());
+    const nextBound = Boolean(next.enabled && String(next.loopId || "").trim());
+    if (prevBound !== nextBound) return nextBound ? next : prev;
+    if (Boolean(prev.enabled) !== Boolean(next.enabled)) return next.enabled ? next : prev;
+    return (next.createdAt || 0) >= (prev.createdAt || 0) ? next : prev;
+  }
+
   async function loadConfig() {
     const data = await chrome.storage.local.get(["bindings", "enabled", "pinnedPath", "continuePrompt"]);
-    let b = data.bindings && typeof data.bindings === "object" ? { ...data.bindings } : {};
+    const rawB = data.bindings && typeof data.bindings === "object" ? data.bindings : {};
+    const b = {};
+    for (const [k, v] of Object.entries(rawB)) {
+      const norm = normalizeChatPath(k);
+      b[norm] = mergeBindingEntry(b[norm], v);
+    }
     if (Object.keys(b).length === 0 && data.enabled && data.pinnedPath) {
-      b[String(data.pinnedPath)] = {
+      b[normalizeChatPath(data.pinnedPath)] = {
         loopId: "",
         enabled: true,
         title: "",
@@ -308,7 +339,8 @@
   }
 
   async function saveBindingForPath(targetPath, patch) {
-    const resp = await sendRuntimeMessageOnce({ type: "UPDATE_BINDING", chatPath: targetPath, patch });
+    const normTarget = normalizeChatPath(targetPath);
+    const resp = await sendRuntimeMessageOnce({ type: "UPDATE_BINDING", chatPath: normTarget, patch });
     if (resp && resp.ok && resp.bindings) {
       bindings = resp.bindings;
       return;
@@ -317,9 +349,9 @@
     const fresh = await chrome.storage.local.get(["bindings"]);
     const next = fresh.bindings && typeof fresh.bindings === "object" ? { ...fresh.bindings } : {};
     if (patch === null) {
-      delete next[targetPath];
+      delete next[normTarget];
     } else {
-      next[targetPath] = { ...(next[targetPath] || {}), ...patch };
+      next[normTarget] = { ...(next[normTarget] || {}), ...patch };
     }
     bindings = next;
     try {
@@ -327,12 +359,20 @@
     } catch {}
   }
 
-  async function saveThisBinding(patch) {
-    return saveBindingForPath(window.location.pathname, patch);
+  function normalizeChatPath(p) {
+    const raw = String(p || "").replace(/\/+$/, "");
+    // Canonicalize /u/0/... to /... so default account 0 never duplicates bindings,
+    // while /u/1/, /u/2/, /u/3/, /u/10/, ... remain distinct per-account paths.
+    return raw.replace(/^\/u\/0(?=\/|$)/, "") || "/";
   }
 
   function isRealChatPath(p) {
-    return /^\/(?:u\/\d+\/)?app\/[A-Za-z0-9_-]{6,}/.test(String(p || ""));
+    const norm = normalizeChatPath(p);
+    return /^\/(?:u\/\d+\/)?(?:app\/[A-Za-z0-9_-]{6,}|gem\/[A-Za-z0-9_-]+\/[A-Za-z0-9_-]{6,})$/.test(norm);
+  }
+
+  function saveThisBinding(patch) {
+    return saveBindingForPath(normalizeChatPath(window.location.pathname), patch);
   }
 
   function composerMentionsSkill(composer) {
@@ -381,8 +421,21 @@
 
   async function tryCompleteAutoAttach() {
     if (!chrome.runtime?.id) return;
+    // Catch newly sent user messages mentioning @gembridge-loop only when the user actually
+    // submitted within the last 15s (prevents false attach when Angular hydrates old chats).
+    const queries = document.querySelectorAll("user-query");
+    if (queries.length > initialUserQueryCount) {
+      initialUserQueryCount = queries.length;
+      if (!sending && Date.now() - lastSendAt >= MIN_SEND_COOLDOWN_MS && Date.now() - lastUserSubmitAt <= 15000) {
+        const latest = queries[queries.length - 1];
+        const qText = (latest?.innerText || latest?.textContent || "").trim();
+        if (SKILL_MENTION_RE.test(qText)) {
+          pendingAutoAttachUntil = Math.max(pendingAutoAttachUntil, Date.now() + AUTO_ATTACH_WINDOW_MS);
+        }
+      }
+    }
     if (pendingAutoAttachUntil <= Date.now()) return;
-    const currentPath = window.location.pathname;
+    const currentPath = normalizeChatPath(window.location.pathname);
     if (!isRealChatPath(currentPath)) return;
     pendingAutoAttachUntil = 0;
 
@@ -414,6 +467,7 @@
 
   function armAutoAttachIfTriggered() {
     if (!chrome.runtime?.id || sending) return;
+    lastUserSubmitAt = Date.now();
     const composer = findComposer();
     if (!composer || !composerMentionsSkill(composer)) return;
     pendingAutoAttachUntil = Date.now() + AUTO_ATTACH_WINDOW_MS;
@@ -421,10 +475,10 @@
   }
 
   function getThisBinding() {
-    return bindings[window.location.pathname] || null;
+    return bindings[normalizeChatPath(window.location.pathname)] || null;
   }
 
-  async function resolveLoopIdForThisChat(force, targetPath = window.location.pathname) {
+  async function resolveLoopIdForThisChat(force, targetPath = normalizeChatPath(window.location.pathname)) {
     const binding = bindings[targetPath] || null;
     if (binding && binding.loopId) {
       return binding.loopId;
@@ -454,9 +508,10 @@
     if (tickRunning) return { ok: false, reason: "Already checking" };
     tickRunning = true;
     try {
-      const tickPath = window.location.pathname;
+      const tickPath = normalizeChatPath(window.location.pathname);
       if (tickPath !== lastPathname) {
         lastPathname = tickPath;
+        initialUserQueryCount = document.querySelectorAll("user-query").length;
         wasGenerating = false;
         idleSince = 0;
         lastSendAt = 0;
@@ -464,6 +519,7 @@
         lastSentIteration = -1;
         consecutiveNoProgress = 0;
         localCooldownUntil = 0;
+        cooldownBackedByBridge = false;
         handledQuotaSignature = "";
       }
       await tryCompleteAutoAttach();
@@ -477,6 +533,7 @@
       if (force) {
         consecutiveNoProgress = 0;
         localCooldownUntil = 0;
+        cooldownBackedByBridge = false;
         handledQuotaSignature = "";
       }
 
@@ -486,6 +543,12 @@
         wasGenerating = true;
         idleSince = 0;
         return { ok: false, reason: "Gemini is currently generating" };
+      }
+      // If background.js nudged us (fromAlarm=true), SQLite already transitioned back to ACTIVE
+      // (either sleep expired or user manually woke via CLI/Viewer), so release bridge-backed cooldown.
+      if (fromAlarm && cooldownBackedByBridge && localCooldownUntil > now) {
+        localCooldownUntil = 0;
+        cooldownBackedByBridge = false;
       }
       if (!force && localCooldownUntil > now) {
         const remSec = Math.ceil((localCooldownUntil - now) / 1000);
@@ -497,7 +560,7 @@
         if (!force && !fromAlarm) return { ok: false, reason: "Settling" };
         if (fromAlarm) {
           await new Promise((r) => setTimeout(r, 1500));
-          if (window.location.pathname !== tickPath) {
+          if (normalizeChatPath(window.location.pathname) !== tickPath) {
             return { ok: false, reason: "Navigated away" };
           }
           if (isGenerating()) {
@@ -531,12 +594,14 @@
             NO_PROGRESS_BACKOFF_MIN[Math.min(consecutiveNoProgress + 1, NO_PROGRESS_BACKOFF_MIN.length - 1)];
           consecutiveNoProgress += 1;
           localCooldownUntil = Date.now() + sleepMin * 60 * 1000;
+          cooldownBackedByBridge = false;
           if (targetLoopId) {
-            await bridgeRequest("/sleep", "POST", {
+            const slResp = await bridgeRequest("/sleep", "POST", {
               loop_id: targetLoopId,
               sleep_minutes: sleepMin,
               reason: `Gemini quota limit detected: ${quota.text.slice(0, 120)}`
             });
+            if (slResp && slResp.ok) cooldownBackedByBridge = true;
           }
           showToast(`Gemini limit detected — sleeping ${sleepMin}m`);
           return { ok: false, reason: `Gemini limit detected (sleeping ${sleepMin}m)` };
@@ -579,12 +644,14 @@
             const idx = Math.min(consecutiveNoProgress - 1, NO_PROGRESS_BACKOFF_MIN.length - 1);
             const backoffMin = NO_PROGRESS_BACKOFF_MIN[idx];
             localCooldownUntil = Date.now() + backoffMin * 60 * 1000;
+            cooldownBackedByBridge = false;
             if (consecutiveNoProgress >= 2) {
-              await bridgeRequest("/sleep", "POST", {
+              const slResp = await bridgeRequest("/sleep", "POST", {
                 loop_id: respLoopId,
                 sleep_minutes: backoffMin,
                 reason: `No iteration progress after ${consecutiveNoProgress} sends (possible 5h limit)`
               });
+              if (slResp && slResp.ok) cooldownBackedByBridge = true;
               showToast(`No progress — sleeping ${backoffMin}m (possible limit)`);
               return { ok: false, reason: `No progress — sleeping ${backoffMin}m` };
             }
@@ -592,7 +659,7 @@
             consecutiveNoProgress = 0;
           }
 
-          if (window.location.pathname !== tickPath) {
+          if (normalizeChatPath(window.location.pathname) !== tickPath) {
             return { ok: false, reason: "Navigated away before send" };
           }
           const ok = await injectAndSend(promptText);
@@ -634,7 +701,7 @@
     }
     if (msg && msg.type === "GET_PAGE_INFO") {
       sendResponse({
-        pathname: window.location.pathname,
+        pathname: normalizeChatPath(window.location.pathname),
         generating: isGenerating(),
         hasComposer: Boolean(findComposer())
       });
@@ -659,7 +726,7 @@
       const target = e.target;
       if (!(target instanceof Element)) return;
       const btn = target.closest(
-        'button[aria-label*="Send" i], button[aria-label*="Submit" i], button[data-test-id="send-button"], button.send-button'
+        'button[aria-label*="Send" i], button[aria-label*="Submit" i], button[aria-label*="Kirim" i], button[data-test-id="send-button"], button.send-button'
       );
       if (btn) {
         armAutoAttachIfTriggered();

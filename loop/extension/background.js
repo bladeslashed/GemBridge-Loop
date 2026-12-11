@@ -5,6 +5,22 @@ const ACTIVE_COLOR = "#0ea5e9"; // Vivid Cyan-Blue for GemBridge
 let pollInFlight = false;
 let lastIconKey = "";
 let bindingQueue = Promise.resolve();
+const lastReloadByTab = new Map();
+
+function normalizeChatPath(p) {
+  const raw = String(p || "").replace(/\/+$/, "");
+  return raw.replace(/^\/u\/0(?=\/|$)/, "") || "/";
+}
+
+function mergeBindingEntry(prev, next) {
+  if (!prev) return next;
+  if (!next) return prev;
+  const prevBound = Boolean(prev.enabled && String(prev.loopId || "").trim());
+  const nextBound = Boolean(next.enabled && String(next.loopId || "").trim());
+  if (prevBound !== nextBound) return nextBound ? next : prev;
+  if (Boolean(prev.enabled) !== Boolean(next.enabled)) return next.enabled ? next : prev;
+  return (next.createdAt || 0) >= (prev.createdAt || 0) ? next : prev;
+}
 
 function runBindingOp(fn) {
   const next = bindingQueue.then(fn, fn);
@@ -29,16 +45,25 @@ async function fetchBridge(path, method = "GET", body = null) {
 
 async function getBindings() {
   const raw = await chrome.storage.local.get(["bindings", "enabled", "pinnedPath"]);
-  let bindings = raw.bindings && typeof raw.bindings === "object" ? { ...raw.bindings } : {};
+  const rawB = raw.bindings && typeof raw.bindings === "object" ? raw.bindings : {};
+  const bindings = {};
+  let migrated = false;
+  for (const [k, v] of Object.entries(rawB)) {
+    const norm = normalizeChatPath(k);
+    if (norm !== k) migrated = true;
+    bindings[norm] = mergeBindingEntry(bindings[norm], v);
+  }
   // One-time migration from legacy single-chat storage
   if (Object.keys(bindings).length === 0 && raw.enabled && raw.pinnedPath) {
-    bindings[String(raw.pinnedPath)] = {
+    bindings[normalizeChatPath(raw.pinnedPath)] = {
       loopId: "",
       enabled: true,
       title: "",
       createdAt: Date.now()
     };
     await chrome.storage.local.set({ bindings, enabled: false, pinnedPath: "" });
+  } else if (migrated) {
+    await chrome.storage.local.set({ bindings });
   }
   return bindings;
 }
@@ -162,7 +187,7 @@ async function injectIntoOpenGeminiTabs() {
   try {
     const tabs = await chrome.tabs.query({ url: "https://gemini.google.com/*" });
     for (const tab of tabs) {
-      if (tab.id) injectIntoTab(tab.id);
+      if (tab.id && !tab.discarded) injectIntoTab(tab.id);
     }
   } catch {}
 }
@@ -213,14 +238,18 @@ async function nudgeBoundTabsIfReady() {
     for (const t of tabs) {
       if (!t.id || !t.url) continue;
       try {
-        const p = new URL(t.url).pathname;
-        if (!tabByPath.has(p)) tabByPath.set(p, t.id);
+        const p = normalizeChatPath(new URL(t.url).pathname);
+        const existing = tabByPath.get(p);
+        if (!existing || (existing.discarded && !t.discarded) || (!existing.active && t.active && !t.discarded)) {
+          tabByPath.set(p, t);
+        }
       } catch {}
     }
 
     for (const [chatPath, binding] of enabledEntries) {
-      const tabId = tabByPath.get(chatPath);
-      if (!tabId) continue;
+      const tab = tabByPath.get(normalizeChatPath(chatPath));
+      if (!tab || !tab.id) continue;
+      const tabId = tab.id;
 
       const boundLoopId = String(binding.loopId || "").trim();
       let shouldNudge = false;
@@ -232,6 +261,18 @@ async function nudgeBoundTabsIfReady() {
         shouldNudge = hasUnclaimedActive;
       }
       if (!shouldNudge) continue;
+
+      // Wake Chrome-discarded background tabs (common with 3+ Gemini windows/accounts)
+      if (tab.discarded) {
+        const prev = lastReloadByTab.get(tabId) || 0;
+        if (Date.now() - prev > 60000) {
+          lastReloadByTab.set(tabId, Date.now());
+          try {
+            await chrome.tabs.reload(tabId);
+          } catch {}
+        }
+        continue;
+      }
 
       let res = await sendTabMessage(tabId, { type: "TRIGGER_TICK" });
       if (res.missingReceiver) {
@@ -257,10 +298,15 @@ chrome.runtime.onConnect.addListener((port) => {
 });
 
 chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
-  if (changeInfo.status === "complete" && tab?.url?.startsWith("https://gemini.google.com/")) {
+  const url = changeInfo.url || tab?.url || "";
+  if ((changeInfo.status === "complete" || changeInfo.url) && url.startsWith("https://gemini.google.com/")) {
     ensureAlarm();
     injectIntoTab(tabId);
   }
+});
+
+chrome.tabs.onRemoved.addListener((tabId) => {
+  lastReloadByTab.delete(tabId);
 });
 
 chrome.runtime.onInstalled.addListener(() => {
@@ -284,8 +330,8 @@ chrome.alarms.onAlarm.addListener((alarm) => {
 chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
   if (!msg) return false;
   if (msg.type === "UPDATE_BINDING") {
-    const targetPath = String(msg.chatPath || "");
-    if (!targetPath) {
+    const targetPath = normalizeChatPath(msg.chatPath || "");
+    if (!targetPath || targetPath === "/") {
       sendResponse({ ok: false });
       return false;
     }
@@ -317,7 +363,7 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
     return true;
   }
   if (msg.type === "CLAIM_LOOP") {
-    const targetPath = String(msg.chatPath || "");
+    const targetPath = normalizeChatPath(msg.chatPath || "");
     const force = Boolean(msg.force);
     runBindingOp(async () => {
       const bindings = await getBindings();

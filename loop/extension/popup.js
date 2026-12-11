@@ -44,11 +44,26 @@ async function getActiveTab() {
   return tabs[0] || null;
 }
 
+function mergeBindingEntry(prev, next) {
+  if (!prev) return next;
+  if (!next) return prev;
+  const prevBound = Boolean(prev.enabled && String(prev.loopId || "").trim());
+  const nextBound = Boolean(next.enabled && String(next.loopId || "").trim());
+  if (prevBound !== nextBound) return nextBound ? next : prev;
+  if (Boolean(prev.enabled) !== Boolean(next.enabled)) return next.enabled ? next : prev;
+  return (next.createdAt || 0) >= (prev.createdAt || 0) ? next : prev;
+}
+
 async function getBindings() {
   const raw = await chrome.storage.local.get(["bindings", "enabled", "pinnedPath"]);
-  let bindings = raw.bindings && typeof raw.bindings === "object" ? { ...raw.bindings } : {};
+  const rawB = raw.bindings && typeof raw.bindings === "object" ? raw.bindings : {};
+  const bindings = {};
+  for (const [k, v] of Object.entries(rawB)) {
+    const norm = normalizeChatPath(k);
+    bindings[norm] = mergeBindingEntry(bindings[norm], v);
+  }
   if (Object.keys(bindings).length === 0 && raw.enabled && raw.pinnedPath) {
-    bindings[String(raw.pinnedPath)] = {
+    bindings[normalizeChatPath(raw.pinnedPath)] = {
       loopId: "",
       enabled: true,
       title: "",
@@ -67,18 +82,28 @@ function escapeHtml(s) {
     .replace(/"/g, "&quot;");
 }
 
+function normalizeChatPath(pathname) {
+  const raw = String(pathname || "").replace(/\/+$/, "");
+  return raw.replace(/^\/u\/0(?=\/|$)/, "") || "/";
+}
+
 function parseAccountTag(pathname) {
   const m = String(pathname || "").match(/^\/u\/(\d+)\//);
   return m ? `u/${m[1]}` : "u/0";
 }
 
 function shortChatId(pathname) {
-  const m = String(pathname || "").match(/\/app\/([A-Za-z0-9_-]+)/);
-  return m ? m[1].slice(0, 8) : String(pathname || "/").slice(0, 14);
+  const p = String(pathname || "");
+  const mApp = p.match(/\/app\/([A-Za-z0-9_-]+)/);
+  if (mApp) return mApp[1].slice(0, 8);
+  const mGem = p.match(/\/gem\/[A-Za-z0-9_-]+\/([A-Za-z0-9_-]+)/);
+  if (mGem) return `gem:${mGem[1].slice(0, 6)}`;
+  return (p || "/").slice(0, 14);
 }
 
 function isRealChatPath(pathname) {
-  return /^\/(?:u\/\d+\/)?app\/[A-Za-z0-9_-]{6,}/.test(String(pathname || ""));
+  const norm = normalizeChatPath(pathname);
+  return /^\/(?:u\/\d+\/)?(?:app\/[A-Za-z0-9_-]{6,}|gem\/[A-Za-z0-9_-]+\/[A-Za-z0-9_-]{6,})$/.test(norm);
 }
 
 function setActionMsg(text) {
@@ -140,7 +165,7 @@ async function refresh() {
   currentPath = "";
   if (onGemini) {
     try {
-      currentPath = new URL(tab.url).pathname;
+      currentPath = normalizeChatPath(new URL(tab.url).pathname);
     } catch {}
   }
 
@@ -232,40 +257,57 @@ async function refresh() {
   stopBtn.disabled = !loopsResp.ok || loopsResp.offline || (cachedLoops.length === 0 && !thisBinding?.loopId);
   stopBtn.textContent = thisBinding?.loopId ? "Stop This Loop" : "Stop Loop";
 
-  // Render active bindings list across all chats/accounts
+  // Render active bindings AND detected open Gemini chat windows across all accounts (/u/0, /u/1, /u/2, /u/3, ...)
   const enabledEntries = Object.entries(bindings).filter(([, b]) => b && b.enabled);
+  const enabledPathSet = new Set(enabledEntries.map(([p]) => normalizeChatPath(p)));
   const tabByPath = new Map();
+  const detectedUnboundTabs = [];
   for (const t of allGeminiTabs) {
     if (!t.id || !t.url) continue;
     try {
-      tabByPath.set(new URL(t.url).pathname, t);
+      const p = normalizeChatPath(new URL(t.url).pathname);
+      const existing = tabByPath.get(p);
+      if (!existing) {
+        tabByPath.set(p, t);
+        if (isRealChatPath(p) && !enabledPathSet.has(p)) {
+          detectedUnboundTabs.push({ path: p, tab: t });
+        }
+      } else if ((existing.discarded && !t.discarded) || (!existing.active && t.active && !t.discarded)) {
+        tabByPath.set(p, t);
+        const idx = detectedUnboundTabs.findIndex((x) => x.path === p);
+        if (idx >= 0) detectedUnboundTabs[idx].tab = t;
+      }
     } catch {}
   }
 
-  if (enabledEntries.length > 0 || cachedLoops.length > 1) {
+  if (enabledEntries.length > 0 || detectedUnboundTabs.length > 0 || cachedLoops.length > 1) {
     bindingsCard.style.display = "block";
-    bindingsCount.textContent = String(enabledEntries.length);
+    bindingsCount.textContent =
+      detectedUnboundTabs.length > 0
+        ? `${enabledEntries.length} / ${enabledEntries.length + detectedUnboundTabs.length} open`
+        : String(enabledEntries.length);
     stopAllBtn.style.display = cachedLoops.length > 1 ? "inline-block" : "none";
 
-    if (enabledEntries.length === 0) {
+    if (enabledEntries.length === 0 && detectedUnboundTabs.length === 0) {
       bindingsList.innerHTML = '<div class="muted">No chats attached yet.</div>';
     } else {
       bindingsList.innerHTML = "";
       for (const [chatPath, b] of enabledEntries) {
+        const normPath = normalizeChatPath(chatPath);
         const lp = b.loopId ? loopById.get(b.loopId) : null;
-        const openTab = tabByPath.get(chatPath);
+        const openTab = tabByPath.get(normPath);
         const item = document.createElement("div");
         item.className = "binding-item";
 
         const titleText = lp?.title || b.title || b.loopId || "Auto (unclaimed)";
         const statusText = lp ? `${lp.status} · #${lp.iteration}` : b.loopId ? "ended" : "waiting";
-        const isCurrent = chatPath === currentPath;
+        const isCurrent = normPath === currentPath;
 
         item.innerHTML = `
           <div class="binding-meta">
             <div class="binding-title">${escapeHtml(titleText)}</div>
             <div class="binding-sub">
-              <span class="pill">${escapeHtml(parseAccountTag(chatPath))}</span>${escapeHtml(shortChatId(chatPath))}${isCurrent ? " (here)" : ""} · ${escapeHtml(statusText)}
+              <span class="pill">${escapeHtml(parseAccountTag(normPath))}</span>${escapeHtml(shortChatId(normPath))}${isCurrent ? " (here)" : ""} · ${escapeHtml(statusText)}
             </div>
           </div>
           <div class="binding-actions"></div>
@@ -286,11 +328,62 @@ async function refresh() {
         rmBtn.textContent = "×";
         rmBtn.title = "Unbind this chat";
         rmBtn.addEventListener("click", async () => {
-          await updateBinding(chatPath, null);
+          await updateBinding(normPath, null);
           setActionMsg("Unbound chat.");
           await refresh();
         });
         actions.appendChild(rmBtn);
+        bindingsList.appendChild(item);
+      }
+
+      for (const { path: tabPath, tab: openTab } of detectedUnboundTabs) {
+        const item = document.createElement("div");
+        item.className = "binding-item";
+        const isCurrent = tabPath === currentPath;
+        const rawTitle = String(openTab.title || "").replace(/\s*-\s*Google Gemini$/i, "").trim();
+        const titleText = rawTitle || shortChatId(tabPath);
+
+        item.innerHTML = `
+          <div class="binding-meta">
+            <div class="binding-title">${escapeHtml(titleText)}</div>
+            <div class="binding-sub">
+              <span class="pill">${escapeHtml(parseAccountTag(tabPath))}</span>${escapeHtml(shortChatId(tabPath))}${isCurrent ? " (here)" : ""} · detected
+            </div>
+          </div>
+          <div class="binding-actions"></div>
+        `;
+        const actions = item.querySelector(".binding-actions");
+        const attachBtn = document.createElement("button");
+        attachBtn.className = "primary btn-sm";
+        attachBtn.textContent = "Attach";
+        attachBtn.addEventListener("click", async () => {
+          if (openTab.discarded) {
+            try {
+              await chrome.tabs.reload(openTab.id);
+            } catch {}
+          } else {
+            await ensureContentScript(openTab.id);
+          }
+          await updateBinding(tabPath, {
+            loopId: "",
+            enabled: true,
+            title: titleText,
+            createdAt: Date.now()
+          });
+          setActionMsg(`Attached ${parseAccountTag(tabPath)} · ${shortChatId(tabPath)}.`);
+          await refresh();
+        });
+        actions.appendChild(attachBtn);
+        if (!isCurrent) {
+          const goBtn = document.createElement("button");
+          goBtn.className = "secondary btn-sm";
+          goBtn.textContent = "Go";
+          goBtn.addEventListener("click", async () => {
+            await chrome.tabs.update(openTab.id, { active: true });
+            if (openTab.windowId) await chrome.windows.update(openTab.windowId, { focused: true });
+          });
+          actions.appendChild(goBtn);
+        }
         bindingsList.appendChild(item);
       }
     }

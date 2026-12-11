@@ -131,10 +131,12 @@ class LoopStore:
                     pass
 
     @staticmethod
-    def _normalize_criteria(criteria: list[Any] | None) -> list[dict[str, Any]]:
+    def _normalize_criteria(criteria: list[Any] | str | None) -> list[dict[str, Any]]:
         out: list[dict[str, Any]] = []
         if not criteria:
             return out
+        if isinstance(criteria, str):
+            criteria = [criteria]
         for item in criteria:
             if isinstance(item, str) and item.strip():
                 out.append({"text": item.strip(), "done": False})
@@ -328,8 +330,42 @@ class LoopStore:
         mark_goal_done: bool = False,
         sleep_minutes: int = 0,
     ) -> dict[str, Any]:
+        # Phase 1: Read current loop row in a short transaction so we never hold a
+        # SQLite read snapshot open across a slow verify_cmd subprocess (which would
+        # trigger SQLITE_BUSY_SNAPSHOT when another loop writes concurrently).
         with self._connect() as conn:
             row = self._resolve_loop_row(conn, loop_id, active_only=False)
+            if row is None:
+                return {
+                    "ok": False,
+                    "status": "NOT_FOUND",
+                    "directive": "No matching loop found. Call list or start a new loop first.",
+                }
+            if row["status"] != "ACTIVE":
+                data = self._row_to_dict(row, history=self._fetch_history(conn, row["id"]))
+                data["ok"] = True
+                data["directive"] = (
+                    f"Loop '{row['id']}' is already {row['status']}"
+                    + (f" ({row['stop_reason']})" if row["stop_reason"] else "")
+                    + ". Stop looping, report the current state to the user, and mark any recurring Scheduled Task completed."
+                )
+                return data
+            resolved_id = row["id"]
+            verify_cmd = row["verify_cmd"]
+            verify_cwd = row["cwd"]
+            verify_timeout = int(row["verify_timeout_sec"])
+
+        ran_verify = bool(verify_cmd and run_verify)
+        ran_verify_exit: int | None = None
+        ran_verify_output: str = ""
+        if ran_verify:
+            ran_verify_exit, ran_verify_output = self._run_verify(
+                verify_cmd, verify_cwd, verify_timeout
+            )
+
+        # Phase 2: Re-read fresh row and commit atomically
+        with self._connect() as conn:
+            row = conn.execute("SELECT * FROM loops WHERE id = ?", (resolved_id,)).fetchone()
             if row is None:
                 return {
                     "ok": False,
@@ -349,6 +385,8 @@ class LoopStore:
                 return data
 
             criteria = json.loads(row["criteria_json"] or "[]")
+            if isinstance(completed_criteria, str):
+                completed_criteria = [completed_criteria]
             if completed_criteria and row["mode"] == "goal":
                 done_set = {c.strip().lower() for c in completed_criteria if isinstance(c, str) and c.strip()}
                 for item in criteria:
@@ -356,18 +394,10 @@ class LoopStore:
                         item["done"] = True
 
             new_iter = int(row["iteration"]) + 1
-            verify_exit_code: int | None = row["last_verify_exit_code"]
-            verify_output: str = row["last_verify_output"]
-            ran_verify = bool(row["verify_cmd"] and run_verify)
-            hist_verify_exit: int | None = None
-            hist_verify_output: str = ""
-
-            if ran_verify:
-                verify_exit_code, verify_output = self._run_verify(
-                    row["verify_cmd"], row["cwd"], int(row["verify_timeout_sec"])
-                )
-                hist_verify_exit = verify_exit_code
-                hist_verify_output = verify_output
+            verify_exit_code: int | None = ran_verify_exit if ran_verify else row["last_verify_exit_code"]
+            verify_output: str = ran_verify_output if ran_verify else row["last_verify_output"]
+            hist_verify_exit: int | None = ran_verify_exit if ran_verify else None
+            hist_verify_output: str = ran_verify_output if ran_verify else ""
 
             new_scratchpad = row["scratchpad"] if scratchpad is None else scratchpad
             summary_clean = (summary or "").strip()

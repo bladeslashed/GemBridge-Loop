@@ -256,7 +256,11 @@ def _int_arg(args: dict[str, Any], key: str, default: int) -> int:
 
 def _bool_arg(args: dict[str, Any], key: str, default: bool) -> bool:
     val = args.get(key)
-    return default if val is None else bool(val)
+    if val is None or val == "":
+        return default
+    if isinstance(val, str):
+        return val.strip().lower() in ("1", "true", "yes", "on")
+    return bool(val)
 
 
 def _handle_tool_call(store: LoopStore, name: str, args: dict[str, Any]) -> dict[str, Any]:
@@ -271,7 +275,7 @@ def _handle_tool_call(store: LoopStore, name: str, args: dict[str, Any]) -> dict
                 verify_cmd=args.get("verify_cmd") or "",
                 verify_timeout_sec=_int_arg(args, "verify_timeout_sec", 60),
                 cwd=args.get("cwd") or "",
-                max_iterations=args.get("max_iterations"),
+                max_iterations=None if args.get("max_iterations") in (None, "") else int(args["max_iterations"]),
                 scratchpad=args.get("scratchpad") or "",
             )
         elif name == "checkpoint":
@@ -330,6 +334,9 @@ def main() -> None:
             req = json.loads(line)
         except json.JSONDecodeError as exc:
             _write_message(_error_response(None, -32700, f"Parse error: {exc}"))
+            continue
+        if not isinstance(req, dict):
+            _write_message(_error_response(None, -32600, "Invalid Request: expected JSON object"))
             continue
 
         req_id = req.get("id")
