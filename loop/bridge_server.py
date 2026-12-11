@@ -59,15 +59,18 @@ class BridgeHandler(BaseHTTPRequestHandler):
         listed = self.store.list_loops(status="ACTIVE", limit=50)
         loops_out: list[dict[str, Any]] = []
         has_active = False
-        has_waiting = False
+        has_busy = False
+        has_sleeping = False
         for item in listed.get("loops", []):
             lid = item["loop_id"]
             st = self.store.get_status(loop_id=lid, claim_lease_sec=0)
             live_status = st.get("status", "ACTIVE")
             if live_status == "ACTIVE":
                 has_active = True
-            elif live_status in ("SLEEPING", "BUSY"):
-                has_waiting = True
+            elif live_status == "BUSY":
+                has_busy = True
+            elif live_status == "SLEEPING":
+                has_sleeping = True
             loops_out.append(
                 {
                     "loop_id": lid,
@@ -81,7 +84,14 @@ class BridgeHandler(BaseHTTPRequestHandler):
                     "updated_at": st.get("updated_at", item.get("updated_at", "")),
                 }
             )
-        summary_status = "ACTIVE" if has_active else ("SLEEPING" if has_waiting else "IDLE")
+        if has_active:
+            summary_status = "ACTIVE"
+        elif has_busy:
+            summary_status = "BUSY"
+        elif has_sleeping:
+            summary_status = "SLEEPING"
+        else:
+            summary_status = "IDLE"
         return {
             "ok": True,
             "count": len(loops_out),

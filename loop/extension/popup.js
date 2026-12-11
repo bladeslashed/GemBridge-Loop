@@ -196,7 +196,8 @@ async function refresh() {
     toggleBtn.className = "primary";
   }
   toggleBtn.disabled = !isAttached && !realChat;
-  if (onGemini && !realChat && !isAttached) {
+  const actionMsgEl = document.getElementById("actionMsg");
+  if (onGemini && !realChat && !isAttached && (!actionMsgEl || !actionMsgEl.textContent)) {
     setActionMsg("Send a message first (or mention @gembridge-loop to auto-attach).");
   }
   const nudgeBtn = document.getElementById("nudgeBtn");
@@ -319,12 +320,13 @@ document.getElementById("nudgeBtn").addEventListener("click", async () => {
     setActionMsg("No active Gemini tab.");
     return;
   }
+  const selectedId = String(document.getElementById("loopSelect")?.value || "").trim();
   setActionMsg("Sending...");
-  let res = await sendToTab(tab.id, { type: "SEND_NOW" });
+  let res = await sendToTab(tab.id, { type: "SEND_NOW", loopId: selectedId });
   if (res.missingReceiver) {
     const injected = await ensureContentScript(tab.id);
     if (injected) {
-      res = await sendToTab(tab.id, { type: "SEND_NOW" });
+      res = await sendToTab(tab.id, { type: "SEND_NOW", loopId: selectedId });
     }
   }
   setActionMsg(res.ok ? "Sent!" : res.reason || "Could not send.");

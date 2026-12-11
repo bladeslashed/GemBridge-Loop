@@ -206,19 +206,22 @@
     continuePrompt = String(data.continuePrompt || "").trim();
   }
 
-  async function saveThisBinding(patch) {
-    const currentPath = window.location.pathname;
+  async function saveBindingForPath(targetPath, patch) {
     const fresh = await chrome.storage.local.get(["bindings"]);
     const next = fresh.bindings && typeof fresh.bindings === "object" ? { ...fresh.bindings } : {};
     if (patch === null) {
-      delete next[currentPath];
+      delete next[targetPath];
     } else {
-      next[currentPath] = { ...(next[currentPath] || {}), ...patch };
+      next[targetPath] = { ...(next[targetPath] || {}), ...patch };
     }
     bindings = next;
     try {
       await chrome.storage.local.set({ bindings: next });
     } catch {}
+  }
+
+  async function saveThisBinding(patch) {
+    return saveBindingForPath(window.location.pathname, patch);
   }
 
   function isRealChatPath(p) {
@@ -279,13 +282,26 @@
     await loadConfig();
     const existing = bindings[currentPath];
     if (!existing || !existing.enabled) {
-      await saveThisBinding({
-        loopId: existing?.loopId || "",
+      await saveBindingForPath(currentPath, {
+        loopId: "",
         enabled: true,
-        title: existing?.title || "",
-        createdAt: existing?.createdAt || Date.now()
+        title: "",
+        createdAt: Date.now()
       });
       showToast("Auto-attached to this chat");
+    } else if (existing.loopId) {
+      // If this chat was still bound to an ended loop, clear stale loopId so a new loop can be claimed
+      const stResp = await bridgeRequest(`/status?loop_id=${encodeURIComponent(existing.loopId)}`, "GET");
+      const st = stResp.ok && stResp.data ? stResp.data.status : "";
+      if (st === "DONE" || st === "STOPPED" || st === "MAX_ITERATIONS" || st === "IDLE") {
+        await saveBindingForPath(currentPath, {
+          loopId: "",
+          enabled: true,
+          title: "",
+          createdAt: Date.now()
+        });
+        showToast("Re-armed chat for new loop");
+      }
     }
   }
 
@@ -337,7 +353,7 @@
     return force ? loops[0].loop_id : "";
   }
 
-  async function tick(force = false, fromAlarm = false) {
+  async function tick(force = false, fromAlarm = false, overrideLoopId = "") {
     if (!chrome.runtime?.id) {
       if (pollTimerId) clearInterval(pollTimerId);
       return { ok: false, reason: "Extension reloaded" };
@@ -345,8 +361,9 @@
     if (tickRunning) return { ok: false, reason: "Already checking" };
     tickRunning = true;
     try {
-      if (window.location.pathname !== lastPathname) {
-        lastPathname = window.location.pathname;
+      const tickPath = window.location.pathname;
+      if (tickPath !== lastPathname) {
+        lastPathname = tickPath;
         wasGenerating = false;
         idleSince = 0;
         lastSendAt = 0;
@@ -354,7 +371,7 @@
       await tryCompleteAutoAttach();
       if (sending) return { ok: false, reason: "Already sending" };
 
-      const binding = getThisBinding();
+      const binding = bindings[tickPath] || null;
       if (!force && (!binding || !binding.enabled)) {
         return { ok: false, reason: "Not attached" };
       }
@@ -372,6 +389,9 @@
         if (!force && !fromAlarm) return { ok: false, reason: "Settling" };
         if (fromAlarm) {
           await new Promise((r) => setTimeout(r, 1500));
+          if (window.location.pathname !== tickPath) {
+            return { ok: false, reason: "Navigated away" };
+          }
           if (isGenerating()) {
             wasGenerating = true;
             idleSince = 0;
@@ -386,7 +406,8 @@
       if (!composer) return { ok: false, reason: "Composer not found on page" };
       if (!force && composerHasDraft(composer)) return { ok: false, reason: "Draft text in composer" };
 
-      const targetLoopId = await resolveLoopIdForThisChat(force);
+      const cleanOverride = String(overrideLoopId || "").trim();
+      const targetLoopId = cleanOverride || (await resolveLoopIdForThisChat(force));
       if (!targetLoopId && !force) {
         return { ok: false, reason: "Waiting for an unclaimed active loop" };
       }
@@ -405,17 +426,21 @@
         const st = resp.data?.status || "IDLE";
         if (
           targetLoopId &&
+          !cleanOverride &&
           binding &&
           binding.enabled &&
           (st === "DONE" || st === "STOPPED" || st === "MAX_ITERATIONS" || st === "IDLE")
         ) {
-          await saveThisBinding(null);
+          await saveBindingForPath(tickPath, null);
           showToast(`Loop ${targetLoopId} finished (${st})`);
           return { ok: false, reason: `Loop ${targetLoopId} is ${st}` };
         }
 
         const promptText = resp.data?.prompt || "";
         if (resp.data && resp.data.should_send && promptText) {
+          if (window.location.pathname !== tickPath) {
+            return { ok: false, reason: "Navigated away before send" };
+          }
           const ok = await injectAndSend(promptText);
           if (ok) {
             lastSendAt = Date.now();
@@ -441,7 +466,7 @@
   chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
     if (msg && msg.type === "SEND_NOW") {
       loadConfig()
-        .then(() => tick(true, false))
+        .then(() => tick(true, false, msg.loopId || ""))
         .then((res) => sendResponse(res));
       return true;
     }

@@ -52,7 +52,7 @@ def main() -> None:
     if args.cmd == "list":
         res = store.list_loops(status=args.status, limit=args.limit)
     elif args.cmd == "status":
-        res = store.get_status(loop_id=args.loop_id)
+        res = store.get_status(loop_id=args.loop_id, claim_lease_sec=0)
     elif args.cmd == "stop":
         res = store.stop_loop(loop_id=args.loop_id, reason=args.reason)
     elif args.cmd == "stop-all":
