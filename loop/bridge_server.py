@@ -16,6 +16,8 @@ from typing import Any
 from urllib.parse import parse_qs, urlsplit
 
 from loop_store import LoopStore
+from swarm_store import SwarmStore
+from swarm_ui import SWARM_UI_HTML
 
 DEFAULT_PORT = int(os.environ.get("GEMBRIDGE_LOOP_BRIDGE_PORT", "8799"))
 DEFAULT_CONTINUE_PROMPT = "Use @gembridge-loop and @Gembridge to continue my active GemBridge loop."
@@ -38,6 +40,7 @@ def format_continue_prompt(custom_prompt: str, loop_id: str, targeted: bool) -> 
 
 class BridgeHandler(BaseHTTPRequestHandler):
     store: LoopStore
+    swarm_store: SwarmStore
 
     def log_message(self, format: str, *args: Any) -> None:
         # Keep console output quiet and clean
@@ -89,6 +92,15 @@ class BridgeHandler(BaseHTTPRequestHandler):
             "loops": loops_out,
         }
 
+    def _send_html(self, code: int, html_text: str) -> None:
+        raw = html_text.encode("utf-8")
+        self.send_response(code)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Length", str(len(raw)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(raw)
+
     def do_OPTIONS(self) -> None:
         self._send_json(200, {"ok": True})
 
@@ -107,6 +119,21 @@ class BridgeHandler(BaseHTTPRequestHandler):
         if route == "/status":
             data = self.store.get_status(loop_id=loop_id, claim_lease_sec=0)
             self._send_json(200, data)
+            return
+        if route in ("/swarm", "/swarm/ui"):
+            self._send_html(200, SWARM_UI_HTML)
+            return
+        if route == "/swarm/state":
+            swarm_id = (qs.get("swarm_id", [""])[0] or "").strip() or None
+            state = self.swarm_store.get_swarm_state(swarm_id=swarm_id)
+            if state.get("swarm") and state["swarm"].get("status") == "ACTIVE":
+                if self.swarm_store.check_stall(state["swarm"]["swarm_id"]):
+                    state = self.swarm_store.get_swarm_state(swarm_id=state["swarm"]["swarm_id"])
+            self._send_json(200, state)
+            return
+        if route == "/swarm/list":
+            status_filter = (qs.get("status", [""])[0] or "").strip() or None
+            self._send_json(200, self.swarm_store.list_swarms(status=status_filter))
             return
         self._send_json(404, {"ok": False, "error": "Not found"})
 
@@ -174,6 +201,69 @@ class BridgeHandler(BaseHTTPRequestHandler):
             self._send_json(200, res)
             return
 
+        if route == "/swarm/next":
+            swarm_id = str(body.get("swarm_id") or "").strip()
+            handle = str(body.get("handle") or "").strip()
+            if not swarm_id or not handle:
+                self._send_json(400, {"ok": False, "error": "swarm_id and handle are required"})
+                return
+            self._send_json(200, self.swarm_store.get_member_next(swarm_id=swarm_id, handle=handle))
+            return
+
+        if route == "/swarm/spawn-ack":
+            swarm_id = str(body.get("swarm_id") or "").strip()
+            handle = str(body.get("handle") or "").strip()
+            chat_path = str(body.get("chat_path") or "").strip()
+            account_slot = str(body.get("account_slot") or "").strip()
+            if not swarm_id or not handle:
+                self._send_json(400, {"ok": False, "error": "swarm_id and handle are required"})
+                return
+            self._send_json(
+                200,
+                self.swarm_store.ack_spawn(
+                    swarm_id=swarm_id,
+                    handle=handle,
+                    chat_path=chat_path,
+                    account_slot=account_slot,
+                ),
+            )
+            return
+
+        if route == "/swarm/post":
+            try:
+                res = self.swarm_store.post_message(
+                    swarm_id=body.get("swarm_id"),
+                    author_handle=str(body.get("handle") or "user"),
+                    body=str(body.get("body") or ""),
+                    kind=str(body.get("kind") or "update"),
+                    park=bool(body.get("park", False)),
+                )
+                self._send_json(200, res)
+            except Exception as exc:
+                self._send_json(400, {"ok": False, "error": str(exc)})
+            return
+
+        if route == "/swarm/kill":
+            try:
+                res = self.swarm_store.kill_member(
+                    swarm_id=body.get("swarm_id"),
+                    handle=str(body.get("handle") or ""),
+                    reason=str(body.get("reason") or "Killed from Swarm UI"),
+                )
+                self._send_json(200, res)
+            except Exception as exc:
+                self._send_json(400, {"ok": False, "error": str(exc)})
+            return
+
+        if route == "/swarm/stop":
+            res = self.swarm_store.stop_swarm(
+                swarm_id=body.get("swarm_id"),
+                status=str(body.get("status") or "STOPPED"),
+                reason=str(body.get("reason") or "Stopped from Swarm UI"),
+            )
+            self._send_json(200, res)
+            return
+
         self._send_json(404, {"ok": False, "error": "Not found"})
 
 
@@ -183,11 +273,13 @@ def main() -> None:
     args = parser.parse_args()
 
     store = LoopStore()
+    swarm_store = SwarmStore(store.db_path)
 
     class BoundHandler(BridgeHandler):
         pass
 
     BoundHandler.store = store
+    BoundHandler.swarm_store = swarm_store
     server = ThreadingHTTPServer(("127.0.0.1", args.port), BoundHandler)
     print(f"[gembridge-loop] Bridge listening on http://127.0.0.1:{args.port} (DB: {store.db_path})", flush=True)
     try:
