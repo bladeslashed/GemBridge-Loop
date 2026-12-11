@@ -143,7 +143,7 @@ class BridgeHandler(BaseHTTPRequestHandler):
             st = self.store.get_status(loop_id=req_loop_id, claim_lease_sec=0)
             status = st.get("status", "IDLE")
             actual_loop_id = str(st.get("loop_id") or req_loop_id or "")
-            if force_wake and status == "SLEEPING" and actual_loop_id:
+            if force_wake and status in ("SLEEPING", "BUSY") and actual_loop_id:
                 self.store.clear_sleep(loop_id=actual_loop_id)
                 st = self.store.get_status(loop_id=actual_loop_id, claim_lease_sec=0)
                 status = st.get("status", "IDLE")

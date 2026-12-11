@@ -15,10 +15,10 @@ Drive persistent local loops exposed through GemBridge (`loop__start`, `loop__st
 ## Steps
 
 1. Start a loop when requested using `loop__start`: use `mode="goal"` (with `goal`, `criteria`, and optional `verify_cmd`) for a finish condition, or `mode="open"` (with optional `instructions`) for a goal-less loop that runs until stopped.
-2. At the start of every resume, extension tick, or Scheduled Task tick, call `loop__status()`.
+2. At the start of every resume, extension tick, or Scheduled Task tick, call `loop__status(loop_id=...)` (if the prompt names a specific `loop_id` like `lp_xxxxxxxx`, **always pass it** so concurrent loops never collide; omit `loop_id` only when checking the single active loop).
    - If `status` is `BUSY` (another tick holds the lease) or `SLEEPING` (waiting on `sleep_until`), do nothing and end your turn cleanly.
    - If `status` is `IDLE`, `DONE`, `STOPPED`, or `MAX_ITERATIONS`, report the final status and stop working.
-3. If `status` is `ACTIVE`, resume from `goal`/`instructions`, `remaining_criteria`, `next_step`, and `scratchpad`, execute the next unit of work, and call `loop__checkpoint(summary, completed_criteria, next_step, scratchpad, sleep_minutes=...)`.
+3. If `status` is `ACTIVE`, resume from `goal`/`instructions`, `remaining_criteria`, `next_step`, and `scratchpad`, execute the next unit of work, and call `loop__checkpoint(loop_id=..., summary=..., completed_criteria=..., next_step=..., scratchpad=..., sleep_minutes=...)` — **always passing the same `loop_id`** when known or when multiple loops are active.
    - **Always pass `sleep_minutes` explicitly on every `loop__checkpoint` call:**
      - Pass `sleep_minutes=0` when ready to continue immediately on the next tick/turn.
      - Pass `sleep_minutes=<N>` whenever the user requests a delay, sleep, or cooldown (use their exact requested minutes) **or** whenever waiting on a long-running background process (training run, build, eval, download—typically `10` to `60` minutes).
@@ -33,4 +33,5 @@ Drive persistent local loops exposed through GemBridge (`loop__start`, `loop__st
 - Never burn turn budget polling a slow background job in a tight loop (`shell_exec` sleep or repeated `job_status` polls); checkpoint with `sleep_minutes` instead and let the loop wake up automatically when `sleep_until` expires.
 - Never declare a `goal` loop finished on your own; wait for `loop__checkpoint` to return `DONE`.
 - Never stop an `open` loop on your own unless `loop__checkpoint` returns `STOPPED` or `MAX_ITERATIONS`.
+- Always pass `loop_id` to `loop__status`, `loop__checkpoint`, and `loop__stop` whenever a `lp_...` ID is in the prompt or returned by `loop__start`—omitting it with 2+ active loops can hijack another loop.
 - Always end with a `loop__checkpoint` call when pausing mid-loop so the 10-minute lease is released cleanly for the next tick.

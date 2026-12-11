@@ -260,6 +260,15 @@ def test_bridge_multi_loop_endpoints() -> None:
             assert n1_forced["should_send"] is True
             assert n1_forced["status"] == "ACTIVE"
 
+            # Manual force wake on /next also clears a stale BUSY lease
+            store.get_status(loop_id=l1, claim_lease_sec=600)
+            n1_busy = req("/next", "POST", {"loop_id": l1})
+            assert n1_busy["should_send"] is False
+            assert n1_busy["status"] == "BUSY"
+            n1_force_busy = req("/next", "POST", {"loop_id": l1, "force": True})
+            assert n1_force_busy["should_send"] is True
+            assert n1_force_busy["status"] == "ACTIVE"
+
             # Stopping l1 leaves l2 untouched
             st_stop = req("/stop", "POST", {"loop_id": l1, "reason": "done alpha"})
             assert st_stop["status"] == "STOPPED"
@@ -298,6 +307,33 @@ def test_atomic_lease_and_null_mcp_args() -> None:
         assert res_ls["isError"] is False
 
 
+def test_run_verify_false_blocks_stale_done() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        store = LoopStore(Path(tmp) / "verify.db")
+        lid = store.start_loop(
+            mode="goal",
+            goal="Verify must run on final checkpoint",
+            criteria=["step 1", "step 2"],
+            verify_cmd="echo ok",
+            cwd=tmp,
+        )["loop_id"]
+
+        # Iter 1: verify_cmd passes (exit 0), but step 2 remains
+        cp1 = store.checkpoint_loop(loop_id=lid, summary="s1", completed_criteria=["step 1"], run_verify=True)
+        assert cp1["action_status"] == "CONTINUE"
+        assert cp1["last_verify_exit_code"] == 0
+
+        # Iter 2: mark step 2 done, but skip verification (run_verify=False) -> must NOT mark DONE
+        cp2 = store.checkpoint_loop(loop_id=lid, summary="s2", completed_criteria=["step 2"], run_verify=False)
+        assert cp2["action_status"] == "CONTINUE", f"Expected CONTINUE when run_verify=False, got {cp2['action_status']}"
+        assert cp2["recent_history"][-1]["verify_exit_code"] is None
+
+        # Iter 3: run verification -> now DONE
+        cp3 = store.checkpoint_loop(loop_id=lid, summary="s3", run_verify=True)
+        assert cp3["action_status"] == "DONE"
+        assert cp3["status"] == "DONE"
+
+
 if __name__ == "__main__":
     test_goal_mode_and_resume()
     test_open_mode_unlimited_and_stop()
@@ -305,4 +341,5 @@ if __name__ == "__main__":
     test_mcp_stdio_protocol()
     test_bridge_multi_loop_endpoints()
     test_atomic_lease_and_null_mcp_args()
+    test_run_verify_false_blocks_stale_done()
     print("ALL TESTS PASSED")

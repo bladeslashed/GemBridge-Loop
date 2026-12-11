@@ -1,8 +1,8 @@
 const DEFAULT_PROMPT = "Use @gembridge-loop and @Gembridge to continue loop {loop_id}.";
 
-function bridgeRequest(path, method = "GET", body = null) {
+function runtimeMessage(payload) {
   return new Promise((resolve) => {
-    chrome.runtime.sendMessage({ type: "BRIDGE_REQUEST", path, method, body }, (resp) => {
+    chrome.runtime.sendMessage(payload, (resp) => {
       if (chrome.runtime.lastError) {
         resolve({ ok: false, offline: true, error: chrome.runtime.lastError.message });
         return;
@@ -10,6 +10,33 @@ function bridgeRequest(path, method = "GET", body = null) {
       resolve(resp || { ok: false, offline: true });
     });
   });
+}
+
+function bridgeRequest(path, method = "GET", body = null) {
+  return runtimeMessage({ type: "BRIDGE_REQUEST", path, method, body });
+}
+
+async function updateBinding(chatPath, patch) {
+  const resp = await runtimeMessage({ type: "UPDATE_BINDING", chatPath, patch });
+  if (resp && resp.ok) return resp.bindings;
+  const next = await getBindings();
+  if (patch === null) delete next[chatPath];
+  else next[chatPath] = { ...(next[chatPath] || {}), ...patch };
+  await chrome.storage.local.set({ bindings: next });
+  return next;
+}
+
+async function clearBindings({ loopId = "", all = false }) {
+  const resp = await runtimeMessage({ type: "CLEAR_BINDINGS", loopId, all });
+  if (resp && resp.ok) return resp.bindings;
+  const next = all ? {} : await getBindings();
+  if (!all && loopId) {
+    for (const [p, b] of Object.entries(next)) {
+      if (b?.loopId === loopId) delete next[p];
+    }
+  }
+  await chrome.storage.local.set({ bindings: next });
+  return next;
 }
 
 async function getActiveTab() {
@@ -259,9 +286,7 @@ async function refresh() {
         rmBtn.textContent = "×";
         rmBtn.title = "Unbind this chat";
         rmBtn.addEventListener("click", async () => {
-          const next = await getBindings();
-          delete next[chatPath];
-          await chrome.storage.local.set({ bindings: next });
+          await updateBinding(chatPath, null);
           setActionMsg("Unbound chat.");
           await refresh();
         });
@@ -280,12 +305,10 @@ document.getElementById("loopSelect").addEventListener("change", async (e) => {
   const bindings = await getBindings();
   if (bindings[currentPath]?.enabled) {
     const lp = cachedLoops.find((l) => l.loop_id === selectedId);
-    bindings[currentPath] = {
-      ...bindings[currentPath],
+    await updateBinding(currentPath, {
       loopId: selectedId,
       title: lp?.title || ""
-    };
-    await chrome.storage.local.set({ bindings });
+    });
     setActionMsg(selectedId ? `Bound this chat to ${selectedId}.` : "Set to auto-bind.");
     await refresh();
   }
@@ -295,20 +318,18 @@ document.getElementById("toggleBtn").addEventListener("click", async () => {
   if (!currentTab?.id || !currentPath) return;
   const bindings = await getBindings();
   if (bindings[currentPath]?.enabled) {
-    delete bindings[currentPath];
-    await chrome.storage.local.set({ bindings });
+    await updateBinding(currentPath, null);
     setActionMsg("Paused this chat.");
   } else {
     await ensureContentScript(currentTab.id);
     const selectedId = String(document.getElementById("loopSelect")?.value || "").trim();
     const lp = cachedLoops.find((l) => l.loop_id === selectedId);
-    bindings[currentPath] = {
+    await updateBinding(currentPath, {
       loopId: selectedId,
       enabled: true,
       title: lp?.title || "",
       createdAt: Date.now()
-    };
-    await chrome.storage.local.set({ bindings });
+    });
     setActionMsg(selectedId ? `Attached to ${selectedId}!` : "Attached this chat!");
   }
   await refresh();
@@ -366,10 +387,7 @@ document.getElementById("stopBtn").addEventListener("click", async () => {
     loop_id: targetId,
     reason: "Stopped from Chrome extension popup"
   });
-  for (const [p, b] of Object.entries(bindings)) {
-    if (b?.loopId === targetId) delete bindings[p];
-  }
-  await chrome.storage.local.set({ bindings });
+  await clearBindings({ loopId: targetId });
   setActionMsg(`Stopped ${targetId}.`);
   await refresh();
 });
@@ -379,7 +397,7 @@ document.getElementById("stopAllBtn").addEventListener("click", async () => {
     stop_all: true,
     reason: "Stopped all loops from Chrome extension popup"
   });
-  await chrome.storage.local.set({ bindings: {} });
+  await clearBindings({ all: true });
   setActionMsg("Stopped all loops.");
   await refresh();
 });

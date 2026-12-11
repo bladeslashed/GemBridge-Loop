@@ -358,11 +358,16 @@ class LoopStore:
             new_iter = int(row["iteration"]) + 1
             verify_exit_code: int | None = row["last_verify_exit_code"]
             verify_output: str = row["last_verify_output"]
+            ran_verify = bool(row["verify_cmd"] and run_verify)
+            hist_verify_exit: int | None = None
+            hist_verify_output: str = ""
 
-            if row["verify_cmd"] and run_verify:
+            if ran_verify:
                 verify_exit_code, verify_output = self._run_verify(
                     row["verify_cmd"], row["cwd"], int(row["verify_timeout_sec"])
                 )
+                hist_verify_exit = verify_exit_code
+                hist_verify_output = verify_output
 
             new_scratchpad = row["scratchpad"] if scratchpad is None else scratchpad
             summary_clean = (summary or "").strip()
@@ -378,7 +383,7 @@ class LoopStore:
 
             if mode == "goal":
                 remaining = [c["text"] for c in criteria if not c.get("done")]
-                verify_ok = (not row["verify_cmd"]) or (verify_exit_code == 0)
+                verify_ok = (not row["verify_cmd"]) or (ran_verify and verify_exit_code == 0)
                 criteria_ok = len(remaining) == 0
                 # If no criteria AND no verify_cmd were provided, require explicit mark_goal_done=True
                 implicit_done = bool(criteria or row["verify_cmd"]) and criteria_ok and verify_ok
@@ -402,7 +407,9 @@ class LoopStore:
                     reasons: list[str] = []
                     if remaining:
                         reasons.append(f"{len(remaining)} criteria remaining")
-                    if row["verify_cmd"] and verify_exit_code != 0:
+                    if row["verify_cmd"] and not ran_verify:
+                        reasons.append("verify_cmd skipped (run_verify=false)")
+                    elif row["verify_cmd"] and verify_exit_code != 0:
                         reasons.append(f"verify_cmd exited {verify_exit_code}")
                     if not criteria and not row["verify_cmd"] and not mark_goal_done:
                         reasons.append("mark_goal_done not yet set to true")
@@ -482,8 +489,8 @@ class LoopStore:
                     new_iter,
                     summary_clean,
                     next_step_clean,
-                    verify_exit_code,
-                    verify_output,
+                    hist_verify_exit,
+                    hist_verify_output,
                     now,
                 ),
             )

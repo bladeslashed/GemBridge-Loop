@@ -311,7 +311,7 @@ fn sqlite_wake_loop(db_path: &str, loop_id: &str) -> Result<(), String> {
     let conn = Connection::open(db_path).map_err(|e| format!("Open DB failed: {e}"))?;
     let _ = conn.busy_timeout(Duration::from_secs(5));
     conn.execute(
-        "UPDATE loops SET sleep_until = '', locked_until = '' WHERE id = ?1",
+        "UPDATE loops SET sleep_until = '', locked_until = '', updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now') WHERE id = ?1",
         [loop_id],
     )
     .map_err(|e| format!("Update failed: {e}"))?;
@@ -322,7 +322,7 @@ fn sqlite_stop_loop(db_path: &str, loop_id: &str) -> Result<(), String> {
     let conn = Connection::open(db_path).map_err(|e| format!("Open DB failed: {e}"))?;
     let _ = conn.busy_timeout(Duration::from_secs(5));
     conn.execute(
-        "UPDATE loops SET status = 'STOPPED', stop_reason = 'Stopped from Loop Viewer', sleep_until = '', locked_until = '' WHERE id = ?1",
+        "UPDATE loops SET status = 'STOPPED', stop_reason = 'Stopped from Loop Viewer', sleep_until = '', locked_until = '', updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now') WHERE id = ?1",
         [loop_id],
     )
     .map_err(|e| format!("Stop failed: {e}"))?;
@@ -365,8 +365,21 @@ fn call_mcp_cloud(
         .send_json(body)
         .map_err(|e| format!("HTTP request failed: {e}"))?;
 
-    let rpc: serde_json::Value = resp
-        .into_json()
+    let raw_body = resp
+        .into_string()
+        .map_err(|e| format!("Response read failed: {e}"))?;
+    let trimmed = raw_body.trim();
+    let json_slice = if trimmed.starts_with('{') {
+        trimmed
+    } else {
+        trimmed
+            .lines()
+            .filter_map(|line| line.strip_prefix("data:").map(str::trim))
+            .filter(|data| !data.is_empty() && *data != "[DONE]")
+            .last()
+            .unwrap_or(trimmed)
+    };
+    let rpc: serde_json::Value = serde_json::from_str(json_slice)
         .map_err(|e| format!("JSON decode failed: {e}"))?;
     if let Some(err) = rpc.get("error") {
         return Err(format!("MCP error: {err}"));
@@ -660,7 +673,7 @@ impl eframe::App for LoopViewerApp {
                         .selected_text(&self.status_filter)
                         .width(85.0)
                         .show_ui(ui, |ui| {
-                            for st in ["ALL", "ACTIVE", "DONE", "STOPPED", "MAX_ITERATIONS"] {
+                            for st in ["ALL", "ACTIVE", "SLEEPING", "BUSY", "DONE", "STOPPED", "MAX_ITERATIONS"] {
                                 ui.selectable_value(&mut self.status_filter, st.to_string(), st);
                             }
                         });

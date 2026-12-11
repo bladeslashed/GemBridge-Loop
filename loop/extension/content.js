@@ -135,24 +135,29 @@
   function parseResetDelayMinutes(text) {
     const s = String(text || "");
     // 1. Relative duration: e.g. "in 4 hours 15 minutes", "in 45 min", "dalam 3 jam 20 menit"
+    // Require at least one duration unit so earlier "in <app name>" doesn't swallow the match.
     const relRe =
-      /(?:in|dalam)\s+(?:(\d{1,2})\s*(?:hours?|hrs?|h|jam))?(?:\s*(?:and|dan)?\s*(\d{1,3})\s*(?:minutes?|mins?|m|menit))?/i;
+      /(?:in|dalam)\s+(?:(\d{1,2})\s*(?:hours?|hrs?|h|jam)\b(?:\s*(?:and|dan)?\s*(\d{1,3})\s*(?:minutes?|mins?|m|menit)\b)?|(\d{1,3})\s*(?:minutes?|mins?|m|menit)\b)/i;
     const rel = s.match(relRe);
-    if (rel && (rel[1] || rel[2])) {
-      const mins = (Number(rel[1] || 0) * 60) + Number(rel[2] || 0);
+    if (rel) {
+      const hrs = Number(rel[1] || 0);
+      const minsOnly = Number(rel[2] || rel[3] || 0);
+      const mins = hrs * 60 + minsOnly;
       if (mins >= 1 && mins <= 360) {
         return Math.min(360, Math.max(5, mins + 2));
       }
     }
 
-    // 2. Clock time: e.g. "resets at 6:30 PM", "until 18:15", "after 5:00 PM", "pukul 18.15"
+    // 2. Clock time: e.g. "resets at 6:30 PM", "until 18:15", "after 5 PM", "pukul 18.15"
+    // Require either :MM/.MM or am/pm so "after 2 hours" or "until 2026" won't match.
     const clockRe =
-      /(?:at|until|after|pukul)\s+(\d{1,2})(?:[:.](\d{2}))?\s*(am|pm)?\b/i;
+      /(?:at|until|after|pukul)\s+(\d{1,2})(?:[:.](\d{2})(?:\s*(am|pm))?|\s*(am|pm))\b/i;
     const clk = s.match(clockRe);
     if (clk) {
       let hr = Number(clk[1]);
       const mn = Number(clk[2] || 0);
-      const ampm = (clk[3] || "").toLowerCase();
+      const ampm = (clk[3] || clk[4] || "").toLowerCase();
+      if (ampm && (hr < 1 || hr > 12)) return 0;
       if (ampm === "pm" && hr < 12) hr += 12;
       if (ampm === "am" && hr === 12) hr = 0;
       if (hr >= 0 && hr <= 23 && mn >= 0 && mn <= 59) {

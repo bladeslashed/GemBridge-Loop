@@ -301,6 +301,21 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
     }).then((res) => sendResponse(res));
     return true;
   }
+  if (msg.type === "CLEAR_BINDINGS") {
+    const targetLoopId = String(msg.loopId || "").trim();
+    const clearAll = Boolean(msg.all);
+    runBindingOp(async () => {
+      const bindings = clearAll ? {} : await getBindings();
+      if (!clearAll && targetLoopId) {
+        for (const [p, b] of Object.entries(bindings)) {
+          if (b?.loopId === targetLoopId) delete bindings[p];
+        }
+      }
+      await chrome.storage.local.set({ bindings });
+      return { ok: true, bindings };
+    }).then((res) => sendResponse(res));
+    return true;
+  }
   if (msg.type === "CLAIM_LOOP") {
     const targetPath = String(msg.chatPath || "");
     const force = Boolean(msg.force);
