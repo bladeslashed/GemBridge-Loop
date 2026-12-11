@@ -375,21 +375,25 @@
     return saveBindingForPath(normalizeChatPath(window.location.pathname), patch);
   }
 
-  function composerMentionsSkill(composer) {
-    if (!composer) return false;
+  function elementMentionsLoopSkill(el) {
+    if (!el) return false;
     const text =
-      composer.tagName === "TEXTAREA"
-        ? composer.value || ""
-        : composer.innerText || composer.textContent || "";
+      el.tagName === "TEXTAREA"
+        ? el.value || ""
+        : el.innerText || el.textContent || "";
     if (SKILL_MENTION_RE.test(text)) return true;
-    if (composer.querySelectorAll) {
-      for (const chip of composer.querySelectorAll(
-        '[contenteditable="false"], [data-test-id*="mention" i], .mention'
+    if (el.querySelectorAll) {
+      for (const chip of el.querySelectorAll(
+        '[contenteditable="false"], [data-test-id*="mention" i], .mention, .chip, mat-chip'
       )) {
         if (SKILL_CHIP_RE.test((chip.textContent || "").trim())) return true;
       }
     }
     return false;
+  }
+
+  function composerMentionsSkill(composer) {
+    return elementMentionsLoopSkill(composer);
   }
 
   function showToast(message) {
@@ -428,8 +432,7 @@
       initialUserQueryCount = queries.length;
       if (!sending && Date.now() - lastSendAt >= MIN_SEND_COOLDOWN_MS && Date.now() - lastUserSubmitAt <= 15000) {
         const latest = queries[queries.length - 1];
-        const qText = (latest?.innerText || latest?.textContent || "").trim();
-        if (SKILL_MENTION_RE.test(qText)) {
+        if (elementMentionsLoopSkill(latest)) {
           pendingAutoAttachUntil = Math.max(pendingAutoAttachUntil, Date.now() + AUTO_ATTACH_WINDOW_MS);
         }
       }
@@ -506,12 +509,21 @@
       hintLoopId,
       force: Boolean(force)
     });
+    if (resp && resp.ok && resp.endedLoopId) {
+      await loadConfig();
+      showToast(`Loop ${resp.endedLoopId} already ${resp.endedStatus}`);
+      return "";
+    }
     if (resp && resp.ok && resp.loopId) {
       if (resp.newlyBound) {
         await loadConfig();
         showToast(`Bound to ${resp.title || resp.loopId}`);
       }
       return resp.loopId;
+    }
+    // Expire stale unbound auto-attach after 3 minutes so an idle chat can never become a zombie thief
+    if (!force && binding && binding.autoAttached && !binding.loopId && binding.createdAt && Date.now() - binding.createdAt > 180000) {
+      await saveBindingForPath(targetPath, null);
     }
     return "";
   }

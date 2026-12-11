@@ -385,23 +385,43 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
           .map(([, b]) => String(b.loopId).trim())
       );
 
-      // 1. Deterministic match: if this chat's own messages mention a specific lp_xxxxxxxx, claim it
+      // 1. Deterministic match: if this chat's own messages mention a specific lp_xxxxxxxx:
+      //    - If it's in active /loops (and not claimed by another chat), bind to it.
+      //    - If it's NOT in active /loops, check /status: if it already ended (DONE/STOPPED/MAX_ITERATIONS),
+      //      do NOT fall through and steal another chat's active loop — unbind this chat cleanly!
       let candidate = null;
-      if (hintLoopId && !claimedByOthers.has(hintLoopId)) {
-        candidate = loops.find((l) => l.loop_id === hintLoopId) || null;
+      if (hintLoopId) {
+        const direct = loops.find((l) => l.loop_id === hintLoopId) || null;
+        if (direct && !claimedByOthers.has(direct.loop_id)) {
+          candidate = direct;
+        } else if (!direct && !force) {
+          const stResp = await fetchBridge(`/status?loop_id=${encodeURIComponent(hintLoopId)}`, "GET");
+          const st = stResp.ok && stResp.data ? stResp.data.status : "";
+          if (st === "DONE" || st === "STOPPED" || st === "MAX_ITERATIONS") {
+            if (targetPath && bindings[targetPath]?.autoAttached && !bindings[targetPath]?.loopId) {
+              delete bindings[targetPath];
+              await chrome.storage.local.set({ bindings });
+            }
+            return { ok: true, loopId: "", endedLoopId: hintLoopId, endedStatus: st, newlyBound: false };
+          }
+        }
       }
 
-      // 2. Otherwise pick an unclaimed non-BUSY loop (for auto-attached chats, only loops created
-      //    after this chat attached so a new chat/account never steals an older chat's loop).
+      // 2. Otherwise pick an unclaimed non-BUSY loop.
+      //    For auto-attached chats (triggered by @gembridge-loop), ONLY claim loops created
+      //    inside this chat's attach window [createdAt - 15s, createdAt + 180s] so a zombie
+      //    auto-attached tab can NEVER steal a loop started later in another chat/account.
       if (!candidate) {
-        const minCreatedMs =
-          existing && existing.autoAttached && existing.createdAt ? Number(existing.createdAt) - 15000 : 0;
+        const isAuto = Boolean(existing && existing.autoAttached && existing.createdAt);
+        const attachMs = isAuto ? Number(existing.createdAt) : 0;
+        const minCreatedMs = isAuto ? attachMs - 15000 : 0;
+        const maxCreatedMs = isAuto ? attachMs + 180000 : 0;
         const eligible = loops.filter((l) => {
           if (claimedByOthers.has(l.loop_id)) return false;
           if (!force && l.status === "BUSY") return false;
-          if (minCreatedMs > 0 && l.created_at) {
+          if (isAuto && l.created_at) {
             const cMs = Date.parse(l.created_at);
-            if (!Number.isNaN(cMs) && cMs < minCreatedMs) return false;
+            if (!Number.isNaN(cMs) && (cMs < minCreatedMs || cMs > maxCreatedMs)) return false;
           }
           return true;
         });
