@@ -137,6 +137,16 @@ class BridgeHandler(BaseHTTPRequestHandler):
             return
         self._send_json(404, {"ok": False, "error": "Not found"})
 
+    @staticmethod
+    def _as_bool(val: Any, default: bool = False) -> bool:
+        if val is None or val == "":
+            return default
+        if isinstance(val, bool):
+            return val
+        if isinstance(val, str):
+            return val.strip().lower() in ("1", "true", "yes", "on")
+        return bool(val)
+
     def do_POST(self) -> None:
         parsed = urlsplit(self.path)
         route = parsed.path
@@ -144,7 +154,8 @@ class BridgeHandler(BaseHTTPRequestHandler):
         body: dict[str, Any] = {}
         if length > 0:
             try:
-                body = json.loads(self.rfile.read(min(length, 65536)).decode("utf-8"))
+                raw_obj = json.loads(self.rfile.read(min(length, 65536)).decode("utf-8"))
+                body = raw_obj if isinstance(raw_obj, dict) else {}
             except Exception:
                 body = {}
 
@@ -193,7 +204,7 @@ class BridgeHandler(BaseHTTPRequestHandler):
         if route == "/stop":
             reason = str(body.get("reason") or "Stopped from Chrome extension")
             req_loop_id = str(body.get("loop_id") or "").strip() or None
-            stop_all = bool(body.get("stop_all", False))
+            stop_all = self._as_bool(body.get("stop_all"), False)
             if req_loop_id and not stop_all:
                 res = self.store.stop_loop(loop_id=req_loop_id, reason=reason)
             else:
@@ -212,12 +223,12 @@ class BridgeHandler(BaseHTTPRequestHandler):
                     owned_paths=body.get("owned_paths"),
                     forbidden_paths=body.get("forbidden_paths"),
                     verify_cmd=str(body.get("verify_cmd") or ""),
-                    use_worktree=bool(body.get("use_worktree", False)),
+                    use_worktree=self._as_bool(body.get("use_worktree"), False),
                     repo_root=str(body.get("repo_root") or ""),
                     base_branch=str(body.get("base_branch") or ""),
                     account_slot=str(body.get("account_slot") or ""),
-                    open_in_new_window=bool(body.get("open_in_new_window", False)),
-                    park_parent=bool(body.get("park_parent", False)),
+                    open_in_new_window=self._as_bool(body.get("open_in_new_window"), False),
+                    park_parent=self._as_bool(body.get("park_parent"), False),
                 )
                 self._send_json(200, res)
             except Exception as exc:
@@ -259,7 +270,7 @@ class BridgeHandler(BaseHTTPRequestHandler):
                     author_handle=str(body.get("handle") or "user"),
                     body=str(body.get("body") or ""),
                     kind=str(body.get("kind") or "update"),
-                    park=bool(body.get("park", False)),
+                    park=self._as_bool(body.get("park"), False),
                 )
                 self._send_json(200, res)
             except Exception as exc:
@@ -279,12 +290,15 @@ class BridgeHandler(BaseHTTPRequestHandler):
             return
 
         if route == "/swarm/stop":
-            res = self.swarm_store.stop_swarm(
-                swarm_id=body.get("swarm_id"),
-                status=str(body.get("status") or "STOPPED"),
-                reason=str(body.get("reason") or "Stopped from Swarm UI"),
-            )
-            self._send_json(200, res)
+            try:
+                res = self.swarm_store.stop_swarm(
+                    swarm_id=body.get("swarm_id"),
+                    status=str(body.get("status") or "STOPPED"),
+                    reason=str(body.get("reason") or "Stopped from Swarm UI"),
+                )
+                self._send_json(200, res)
+            except Exception as exc:
+                self._send_json(400, {"ok": False, "error": str(exc)})
             return
 
         self._send_json(404, {"ok": False, "error": "Not found"})

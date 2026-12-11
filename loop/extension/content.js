@@ -27,6 +27,12 @@
   let pollTimerId = null;
   let keepAlivePort = null;
   let keepAliveTimerId = null;
+  const swarmInitSeen = new Set();
+
+  function normalizeChatPath(p) {
+    const raw = String(p || "").trim();
+    return raw.replace(/^\/u\/0(?=\/app(?:\/|$))/, "");
+  }
 
   function startKeepAlivePort() {
     if (!chrome.runtime?.id) return;
@@ -156,7 +162,8 @@
       sel.removeAllRanges();
       sel.addRange(range);
       const inserted = document.execCommand("insertText", false, text);
-      if (!inserted) {
+      const afterText = (composer.textContent || "").trim();
+      if (!inserted || !afterText) {
         composer.textContent = text;
         composer.dispatchEvent(new InputEvent("input", { bubbles: true, data: text, inputType: "insertText" }));
       }
@@ -232,13 +239,15 @@
   }
 
   async function saveSwarmBinding(chatPath, patch) {
+    const normPath = normalizeChatPath(chatPath);
     const fresh = await chrome.storage.local.get(["swarmBindings"]);
     const next =
       fresh.swarmBindings && typeof fresh.swarmBindings === "object" ? { ...fresh.swarmBindings } : {};
     if (patch === null) {
-      delete next[chatPath];
+      delete next[normPath];
+      if (chatPath !== normPath) delete next[chatPath];
     } else {
-      next[chatPath] = { ...(next[chatPath] || {}), ...patch };
+      next[normPath] = { ...(next[normPath] || {}), ...patch };
     }
     swarmBindings = next;
     try {
@@ -523,6 +532,9 @@
 
   async function handleSwarmInit(payload) {
     if (!payload || !payload.swarmId || !payload.handle) return { ok: false, reason: "Invalid payload" };
+    const initKey = `${payload.swarmId}:${payload.handle}`;
+    if (swarmInitSeen.has(initKey)) return { ok: true, deduped: true };
+    swarmInitSeen.add(initKey);
     // Wait up to 15s for composer to render on newly opened Gemini tab
     let composer = null;
     for (let i = 0; i < 30; i++) {
@@ -530,7 +542,10 @@
       if (composer) break;
       await new Promise((r) => setTimeout(r, 500));
     }
-    if (!composer) return { ok: false, reason: "Composer not ready" };
+    if (!composer) {
+      swarmInitSeen.delete(initKey);
+      return { ok: false, reason: "Composer not ready" };
+    }
 
     const parentHandle = payload.parentHandle || "coordinator";
     const lines = [

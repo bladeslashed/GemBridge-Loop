@@ -283,38 +283,48 @@ async function getSwarmConfig() {
   return { swarmBindings, slots: slots.length ? slots : ["u/0"] };
 }
 
+let swarmPollInFlight = false;
+
+function slotIndex(slot) {
+  const m = /^u\/(\d+)$/i.exec(String(slot || "").trim());
+  return m ? parseInt(m[1], 10) : Number.MAX_SAFE_INTEGER;
+}
+
 async function pollSwarmIfActive() {
-  await loadPendingSpawns();
-  const stResp = await fetchBridge("/swarm/state", "GET");
-  if (!stResp.ok || stResp.offline || !stResp.data?.swarm) return;
-  const sw = stResp.data.swarm;
-  if (sw.status !== "ACTIVE") return;
+  if (swarmPollInFlight) return;
+  swarmPollInFlight = true;
+  try {
+    await loadPendingSpawns();
+    const stResp = await fetchBridge("/swarm/state", "GET");
+    if (!stResp.ok || stResp.offline || !stResp.data?.swarm) return;
+    const sw = stResp.data.swarm;
+    if (sw.status !== "ACTIVE") return;
 
-  const members = Array.isArray(stResp.data.members) ? stResp.data.members : [];
-  const { swarmBindings, slots: configuredSlots } = await getSwarmConfig();
+    const members = Array.isArray(stResp.data.members) ? stResp.data.members : [];
+    const { swarmBindings, slots: configuredSlots } = await getSwarmConfig();
 
-  const tabs = await chrome.tabs.query({ url: "https://gemini.google.com/*" });
-  const tabByPath = new Map();
-  const detectedSlotSet = new Set();
-  for (const t of tabs) {
-    if (!t.id || !t.url) continue;
-    try {
-      const rawPath = new URL(t.url).pathname;
-      detectedSlotSet.add(parseAccountSlot(rawPath));
-      const p = normalizeChatPath(rawPath);
-      const existing = tabByPath.get(p);
-      if (!existing || (existing.discarded && !t.discarded) || (!existing.active && t.active && !t.discarded)) {
-        tabByPath.set(p, t);
-      }
-    } catch {}
-  }
-  // Auto-discover all open account slots (u/0, u/1, u/2, u/3, ...) if user didn't explicitly pin multiple slots
-  const slots =
-    configuredSlots.length > 1
-      ? configuredSlots
-      : detectedSlotSet.size > 0
-        ? Array.from(detectedSlotSet).sort()
-        : configuredSlots;
+    const tabs = await chrome.tabs.query({ url: "https://gemini.google.com/*" });
+    const tabByPath = new Map();
+    const detectedSlotSet = new Set();
+    for (const t of tabs) {
+      if (!t.id || !t.url) continue;
+      try {
+        const rawPath = new URL(t.url).pathname;
+        detectedSlotSet.add(parseAccountSlot(rawPath));
+        const p = normalizeChatPath(rawPath);
+        const existing = tabByPath.get(p);
+        if (!existing || (existing.discarded && !t.discarded) || (!existing.active && t.active && !t.discarded)) {
+          tabByPath.set(p, t);
+        }
+      } catch {}
+    }
+    // Auto-discover all open account slots (u/0, u/1, u/2, ..., u/10) sorted numerically
+    const slots =
+      configuredSlots.length > 1
+        ? configuredSlots
+        : detectedSlotSet.size > 0
+          ? Array.from(detectedSlotSet).sort((a, b) => slotIndex(a) - slotIndex(b))
+          : configuredSlots;
 
   let spawnIdx = 0;
   for (const m of members) {
@@ -400,6 +410,9 @@ async function pollSwarmIfActive() {
         });
       }
     }
+  }
+  } finally {
+    swarmPollInFlight = false;
   }
 }
 

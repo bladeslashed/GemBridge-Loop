@@ -870,14 +870,33 @@ class SwarmStore:
                 return {"ok": True, "status": "KILLED", "directive": f"@{h} is KILLED. Stop working."}
 
             if note and note.strip():
+                note_clean = note.strip()
+                note_mentions = extract_mentions(note_clean)
                 cur = conn.execute(
                     """
                     INSERT INTO swarm_posts (swarm_id, author_handle, mentions_json, kind, body, created_at)
-                    VALUES (?, ?, '[]', 'update', ?, ?)
+                    VALUES (?, ?, ?, 'update', ?, ?)
                     """,
-                    (sid, h, note.strip(), now),
+                    (sid, h, json.dumps(note_mentions), note_clean, now),
                 )
                 last_id = int(cur.lastrowid)
+                if srow["status"] == "ACTIVE" and note_mentions:
+                    mention_set = set(note_mentions)
+                    wake_all = "all" in mention_set
+                    wake_workers = "workers" in mention_set
+                    waiting_rows = conn.execute(
+                        "SELECT * FROM swarm_members WHERE swarm_id = ? AND status = 'WAITING'",
+                        (sid,),
+                    ).fetchall()
+                    for mr in waiting_rows:
+                        mh = mr["handle"]
+                        if mh == h:
+                            continue
+                        if wake_all or (wake_workers and mr["role"] != "coordinator") or (mh in mention_set):
+                            conn.execute(
+                                "UPDATE swarm_members SET status = 'ACTIVE', locked_until = '', updated_at = ? WHERE id = ?",
+                                (now, mr["id"]),
+                            )
             else:
                 last_id = int(mrow["last_read_post_id"] or 0)
 
@@ -986,21 +1005,26 @@ class SwarmStore:
                 return False
             if srow["stall_notified_at"]:
                 return False
+            coord = next((m for m in members if m["role"] == "coordinator"), None) or next(
+                (m for m in members if m["handle"] == "coordinator"), members[0]
+            )
+            coord_handle = coord["handle"]
             conn.execute(
                 """
                 INSERT INTO swarm_posts (swarm_id, author_handle, mentions_json, kind, body, created_at)
-                VALUES (?, 'monitor', '["coordinator"]', 'system', ?, ?)
+                VALUES (?, 'monitor', ?, 'system', ?, ?)
                 """,
                 (
                     swarm_id,
-                    f"@coordinator All swarm members have been WAITING for >{stall_sec}s with no progress. "
+                    json.dumps([coord_handle]),
+                    f"@{coord_handle} All swarm members have been WAITING for >{stall_sec}s with no progress. "
                     "Inspect the board, unblock stalled workers, or close the swarm if complete.",
                     now,
                 ),
             )
             conn.execute(
-                "UPDATE swarm_members SET status = 'ACTIVE', locked_until = '', updated_at = ? WHERE swarm_id = ? AND handle = 'coordinator'",
-                (now, swarm_id),
+                "UPDATE swarm_members SET status = 'ACTIVE', locked_until = '', updated_at = ? WHERE id = ?",
+                (now, coord["id"]),
             )
             conn.execute(
                 "UPDATE swarms SET stall_notified_at = ?, updated_at = ? WHERE id = ?",

@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import sys
 
 from swarm_store import SwarmStore
 
@@ -42,34 +43,44 @@ def main() -> None:
     args = parser.parse_args()
     store = SwarmStore()
 
-    if args.cmd == "status":
-        print(json.dumps(store.get_swarm_state(swarm_id=args.swarm_id), indent=2, ensure_ascii=False))
-    elif args.cmd == "list":
-        print(json.dumps(store.list_swarms(status=args.status), indent=2, ensure_ascii=False))
-    elif args.cmd == "board":
-        st = store.get_swarm_state(swarm_id=args.swarm_id, post_limit=args.limit)
-        if not st.get("swarm"):
-            print("No swarm found.")
-            return
-        sw = st["swarm"]
-        print(f"=== {sw['title']} ({sw['swarm_id']} · {sw['status']}) ===")
-        for p in st["posts"]:
-            print(f"[#{p['id']} {p['created_at']} @{p['author']} ({p['kind']})]")
-            print(f"  {p['body']}\n")
-    elif args.cmd == "post":
-        res = store.post_message(
-            swarm_id=args.swarm_id,
-            author_handle=args.handle,
-            body=" ".join(args.body),
-            kind=args.kind,
-        )
-        print(json.dumps(res, indent=2, ensure_ascii=False))
-    elif args.cmd == "kill":
-        res = store.kill_member(swarm_id=args.swarm_id, handle=args.handle, reason=args.reason)
-        print(json.dumps(res, indent=2, ensure_ascii=False))
-    elif args.cmd == "stop":
-        res = store.stop_swarm(swarm_id=args.swarm_id, status=args.status, reason=args.reason)
-        print(json.dumps(res, indent=2, ensure_ascii=False))
+    try:
+        res: dict | None = None
+        if args.cmd == "status":
+            res = store.get_swarm_state(swarm_id=args.swarm_id)
+            print(json.dumps(res, indent=2, ensure_ascii=False))
+        elif args.cmd == "list":
+            res = store.list_swarms(status=args.status)
+            print(json.dumps(res, indent=2, ensure_ascii=False))
+        elif args.cmd == "board":
+            st = store.get_swarm_state(swarm_id=args.swarm_id, post_limit=max(1, args.limit))
+            if not st.get("swarm"):
+                print("No swarm found.")
+                sys.exit(1)
+            sw = st["swarm"]
+            print(f"=== {sw['title']} ({sw['swarm_id']} · {sw['status']}) ===")
+            for p in st["posts"]:
+                print(f"[#{p['id']} {p['created_at']} @{p['author']} ({p['kind']})]")
+                print(f"  {p['body']}\n")
+        elif args.cmd == "post":
+            res = store.post_message(
+                swarm_id=args.swarm_id,
+                author_handle=args.handle,
+                body=" ".join(args.body),
+                kind=args.kind,
+            )
+            print(json.dumps(res, indent=2, ensure_ascii=False))
+        elif args.cmd == "kill":
+            res = store.kill_member(swarm_id=args.swarm_id, handle=args.handle, reason=args.reason)
+            print(json.dumps(res, indent=2, ensure_ascii=False))
+        elif args.cmd == "stop":
+            res = store.stop_swarm(swarm_id=args.swarm_id, status=args.status, reason=args.reason)
+            print(json.dumps(res, indent=2, ensure_ascii=False))
+    except Exception as exc:
+        print(json.dumps({"ok": False, "error": str(exc)}, indent=2, ensure_ascii=False))
+        sys.exit(1)
+
+    if isinstance(res, dict) and res.get("ok") is False:
+        sys.exit(1)
 
 
 if __name__ == "__main__":
