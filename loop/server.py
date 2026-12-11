@@ -153,8 +153,10 @@ TOOLS: list[dict[str, Any]] = [
     {
         "name": "status",
         "description": (
-            "Inspect the active loop (or a specific loop_id), including goal/instructions, remaining_criteria, "
-            "last_summary, next_step, scratchpad, and recent_history. Call this at the start of every Scheduled Task turn."
+            "Inspect an existing active loop (or a specific loop_id), including goal/instructions, remaining_criteria, "
+            "last_summary, next_step, scratchpad, and recent_history. Call this ONLY when resuming/checking an existing loop "
+            "(always pass loop_id if provided). When the user starts a NEW task in a chat, call loop__start directly instead "
+            "of calling status() so you never hijack another chat's active loop."
         ),
         "inputSchema": {
             "type": "object",

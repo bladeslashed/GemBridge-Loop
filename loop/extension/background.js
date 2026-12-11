@@ -365,6 +365,7 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
   if (msg.type === "CLAIM_LOOP") {
     const targetPath = normalizeChatPath(msg.chatPath || "");
     const force = Boolean(msg.force);
+    const hintLoopId = String(msg.hintLoopId || "").trim();
     runBindingOp(async () => {
       const bindings = await getBindings();
       const existing = targetPath ? bindings[targetPath] : null;
@@ -383,20 +384,41 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
           .filter(([p, b]) => p !== targetPath && b && b.enabled && b.loopId)
           .map(([, b]) => String(b.loopId).trim())
       );
-      const unclaimed =
-        loops.find((l) => l.status === "ACTIVE" && !claimedByOthers.has(l.loop_id)) ||
-        loops.find((l) => !claimedByOthers.has(l.loop_id));
-      if (unclaimed) {
+
+      // 1. Deterministic match: if this chat's own messages mention a specific lp_xxxxxxxx, claim it
+      let candidate = null;
+      if (hintLoopId && !claimedByOthers.has(hintLoopId)) {
+        candidate = loops.find((l) => l.loop_id === hintLoopId) || null;
+      }
+
+      // 2. Otherwise pick an unclaimed non-BUSY loop (for auto-attached chats, only loops created
+      //    after this chat attached so a new chat/account never steals an older chat's loop).
+      if (!candidate) {
+        const minCreatedMs =
+          existing && existing.autoAttached && existing.createdAt ? Number(existing.createdAt) - 15000 : 0;
+        const eligible = loops.filter((l) => {
+          if (claimedByOthers.has(l.loop_id)) return false;
+          if (!force && l.status === "BUSY") return false;
+          if (minCreatedMs > 0 && l.created_at) {
+            const cMs = Date.parse(l.created_at);
+            if (!Number.isNaN(cMs) && cMs < minCreatedMs) return false;
+          }
+          return true;
+        });
+        candidate = eligible.find((l) => l.status === "ACTIVE") || eligible[0] || null;
+      }
+
+      if (candidate) {
         if (targetPath && bindings[targetPath]?.enabled) {
           bindings[targetPath] = {
             ...bindings[targetPath],
-            loopId: unclaimed.loop_id,
-            title: unclaimed.title || ""
+            loopId: candidate.loop_id,
+            title: candidate.title || ""
           };
           await chrome.storage.local.set({ bindings });
-          return { ok: true, loopId: unclaimed.loop_id, title: unclaimed.title || "", newlyBound: true };
+          return { ok: true, loopId: candidate.loop_id, title: candidate.title || "", newlyBound: true };
         }
-        return { ok: true, loopId: unclaimed.loop_id, title: unclaimed.title || "", newlyBound: false };
+        return { ok: true, loopId: candidate.loop_id, title: candidate.title || "", newlyBound: false };
       }
       return { ok: true, loopId: force ? loops[0].loop_id : "", title: force ? loops[0].title || "" : "", newlyBound: false };
     }).then((res) => sendResponse(res));

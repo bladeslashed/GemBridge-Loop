@@ -14,8 +14,8 @@ Drive persistent local loops exposed through GemBridge (`loop__start`, `loop__st
 
 ## Steps
 
-1. Start a loop when requested using `loop__start`: use `mode="goal"` (with `goal`, `criteria`, and optional `verify_cmd`) for a finish condition, or `mode="open"` (with optional `instructions`) for a goal-less loop that runs until stopped.
-2. At the start of every resume, extension tick, or Scheduled Task tick, call `loop__status(loop_id=...)` (if the prompt names a specific `loop_id` like `lp_xxxxxxxx`, **always pass it** so concurrent loops never collide; omit `loop_id` only when checking the single active loop).
+1. **Starting a new loop (new chat or new user task with no `lp_xxxxxxxx` ID):** Call `loop__start` **directly**—do **NOT** call `loop__status()` first and do **NOT** adopt another chat's existing active/busy loop. Use `mode="goal"` (with `goal`, `criteria`, and optional `verify_cmd`) for a finish condition, or `mode="open"` (with optional `instructions`) for a goal-less loop that runs until stopped. **Always include the returned `loop_id` (`lp_xxxxxxxx`) in your reply** so the Chrome extension binds this exact chat to its new loop.
+2. **Resuming an existing loop (extension continuation prompt or Scheduled Task tick):** Call `loop__status(loop_id=...)`—if the prompt names a specific `loop_id` like `lp_xxxxxxxx`, **always pass it** so concurrent loops never collide; omit `loop_id` only when checking a single active loop.
    - If `status` is `BUSY` (another tick holds the lease) or `SLEEPING` (waiting on `sleep_until`), do nothing and end your turn cleanly.
    - If `status` is `IDLE`, `DONE`, `STOPPED`, or `MAX_ITERATIONS`, report the final status and stop working.
 3. If `status` is `ACTIVE`, resume from `goal`/`instructions`, `remaining_criteria`, `next_step`, and `scratchpad`, execute the next unit of work, and call `loop__checkpoint(loop_id=..., summary=..., completed_criteria=..., next_step=..., scratchpad=..., sleep_minutes=...)` — **always passing the same `loop_id`** when known or when multiple loops are active.

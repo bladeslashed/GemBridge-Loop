@@ -445,6 +445,7 @@
       await saveBindingForPath(currentPath, {
         loopId: "",
         enabled: true,
+        autoAttached: true,
         title: "",
         createdAt: Date.now()
       });
@@ -457,6 +458,7 @@
         await saveBindingForPath(currentPath, {
           loopId: "",
           enabled: true,
+          autoAttached: true,
           title: "",
           createdAt: Date.now()
         });
@@ -478,6 +480,18 @@
     return bindings[normalizeChatPath(window.location.pathname)] || null;
   }
 
+  function findMentionedLoopIdInChat() {
+    const nodes = Array.from(document.querySelectorAll("model-response, user-query"));
+    for (let i = nodes.length - 1; i >= Math.max(0, nodes.length - 6); i--) {
+      const txt = nodes[i]?.innerText || nodes[i]?.textContent || "";
+      const matches = txt.match(/\blp_[0-9a-f]{8}\b/gi);
+      if (matches && matches.length > 0) {
+        return matches[matches.length - 1].toLowerCase();
+      }
+    }
+    return "";
+  }
+
   async function resolveLoopIdForThisChat(force, targetPath = normalizeChatPath(window.location.pathname)) {
     const binding = bindings[targetPath] || null;
     if (binding && binding.loopId) {
@@ -485,9 +499,11 @@
     }
 
     // Serialized through background service worker so two tabs can never claim the same loop
+    const hintLoopId = findMentionedLoopIdInChat();
     const resp = await sendRuntimeMessageOnce({
       type: "CLAIM_LOOP",
       chatPath: targetPath,
+      hintLoopId,
       force: Boolean(force)
     });
     if (resp && resp.ok && resp.loopId) {

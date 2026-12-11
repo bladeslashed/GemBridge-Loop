@@ -89,6 +89,7 @@ class BridgeHandler(BaseHTTPRequestHandler):
                     "max_iterations": st.get("max_iterations", item.get("max_iterations", 0)),
                     "sleep_until": st.get("sleep_until", ""),
                     "locked_until": st.get("locked_until", ""),
+                    "created_at": st.get("created_at", item.get("created_at", "")),
                     "updated_at": st.get("updated_at", item.get("updated_at", "")),
                 }
             )
