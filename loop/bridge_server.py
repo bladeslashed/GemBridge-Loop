@@ -22,6 +22,7 @@ from swarm_ui import SWARM_UI_HTML
 
 DEFAULT_PORT = int(os.environ.get("GEMBRIDGE_LOOP_BRIDGE_PORT", "8799"))
 WATCHDOG_INTERVAL_SEC = max(10, int(os.environ.get("GEMBRIDGE_SWARM_WATCHDOG_SEC", "30")))
+MAX_BODY_BYTES = 65536
 DEFAULT_CONTINUE_PROMPT = "Use @gembridge-loop and @Gembridge to continue my active GemBridge loop."
 DEFAULT_TARGETED_PROMPT = "Use @gembridge-loop and @Gembridge to continue loop {loop_id}."
 
@@ -66,7 +67,10 @@ class BridgeHandler(BaseHTTPRequestHandler):
         self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
         self.send_header("Access-Control-Allow-Headers", "Content-Type")
         self.end_headers()
-        self.wfile.write(raw)
+        try:
+            self.wfile.write(raw)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
 
     def _active_loops_snapshot(self) -> dict[str, Any]:
         listed = self.store.list_loops(status="ACTIVE", limit=50)
@@ -121,12 +125,23 @@ class BridgeHandler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(raw)))
         self.send_header("Cache-Control", "no-store")
         self.end_headers()
-        self.wfile.write(raw)
+        try:
+            self.wfile.write(raw)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
 
     def do_OPTIONS(self) -> None:
         self._send_json(200, {"ok": True})
 
     def do_GET(self) -> None:
+        try:
+            self._handle_get()
+        except ValueError as exc:
+            self._send_json(400, {"ok": False, "error": str(exc)})
+        except Exception as exc:
+            self._send_json(500, {"ok": False, "error": str(exc)})
+
+    def _handle_get(self) -> None:
         parsed = urlsplit(self.path)
         route = parsed.path
         qs = parse_qs(parsed.query)
@@ -161,28 +176,48 @@ class BridgeHandler(BaseHTTPRequestHandler):
 
     @staticmethod
     def _as_bool(val: Any, default: bool = False) -> bool:
-        if val is None or val == "":
-            return default
-        if isinstance(val, bool):
-            return val
-        if isinstance(val, str):
-            return val.strip().lower() in ("1", "true", "yes", "on")
-        return bool(val)
+        return _as_bool(val, default)
 
     def do_POST(self) -> None:
-        parsed = urlsplit(self.path)
-        route = parsed.path
-        try:
-            length = max(0, int(self.headers.get("Content-Length") or 0))
-        except ValueError:
+        raw_len = self.headers.get("Content-Length")
+        if raw_len is None or raw_len == "":
             length = 0
+        else:
+            try:
+                length = int(raw_len)
+            except ValueError:
+                self._send_json(400, {"ok": False, "error": "Invalid Content-Length header"})
+                return
+            if length < 0:
+                self._send_json(400, {"ok": False, "error": "Negative Content-Length header"})
+                return
+            if length > MAX_BODY_BYTES:
+                self._send_json(413, {"ok": False, "error": f"Request body too large (max {MAX_BODY_BYTES} bytes)"})
+                return
+
         body: dict[str, Any] = {}
         if length > 0:
             try:
-                raw_obj = json.loads(self.rfile.read(min(length, 65536)).decode("utf-8"))
-                body = raw_obj if isinstance(raw_obj, dict) else {}
-            except Exception:
-                body = {}
+                raw_bytes = self.rfile.read(length)
+                raw_obj = json.loads(raw_bytes.decode("utf-8"))
+            except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                self._send_json(400, {"ok": False, "error": f"Invalid JSON body: {exc}"})
+                return
+            if not isinstance(raw_obj, dict):
+                self._send_json(400, {"ok": False, "error": "Request body must be a JSON object"})
+                return
+            body = raw_obj
+
+        try:
+            self._handle_post(body)
+        except ValueError as exc:
+            self._send_json(400, {"ok": False, "error": str(exc)})
+        except Exception as exc:
+            self._send_json(500, {"ok": False, "error": str(exc)})
+
+    def _handle_post(self, body: dict[str, Any]) -> None:
+        parsed = urlsplit(self.path)
+        route = parsed.path
 
         if route == "/next":
             req_loop_id = str(body.get("loop_id") or "").strip() or None

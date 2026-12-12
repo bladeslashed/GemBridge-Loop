@@ -44,24 +44,38 @@ def _utc_after(seconds: int) -> str:
     return (datetime.now().astimezone() + timedelta(seconds=max(0, int(seconds)))).isoformat(timespec="seconds")
 
 
-def _to_local_iso(iso_ts: str | None) -> str:
-    raw = (iso_ts or "").strip()
-    if not raw:
-        return ""
-    try:
-        dt = datetime.fromisoformat(raw)
-        if dt.tzinfo is None:
-            dt = dt.replace(tzinfo=timezone.utc)
-        return dt.astimezone().isoformat(timespec="seconds")
-    except Exception:
-        return raw
+def _as_bool(val: Any, default: bool = False) -> bool:
+    if val is None or val == "":
+        return default
+    if isinstance(val, bool):
+        return val
+    if isinstance(val, str):
+        return val.strip().lower() in ("1", "true", "yes", "on")
+    return bool(val)
+
+
+def _normalize_str_list(val: Any) -> list[str]:
+    if not val:
+        return []
+    if isinstance(val, str):
+        s = val.strip()
+        return [s] if s else []
+    if isinstance(val, (list, tuple, set)):
+        return [str(p).strip() for p in val if str(p).strip()]
+    s = str(val).strip()
+    return [s] if s else []
 
 
 def _parse_iso(iso_ts: str | None) -> datetime | None:
-    if not iso_ts:
+    if not isinstance(iso_ts, str):
         return None
+    raw = iso_ts.strip()
+    if not raw:
+        return None
+    if raw.endswith(("Z", "z")):
+        raw = raw[:-1] + "+00:00"
     try:
-        dt = datetime.fromisoformat(iso_ts)
+        dt = datetime.fromisoformat(raw)
         if dt.tzinfo is None:
             dt = dt.replace(tzinfo=timezone.utc)
         return dt
@@ -69,9 +83,37 @@ def _parse_iso(iso_ts: str | None) -> datetime | None:
         return None
 
 
+def _to_local_iso(iso_ts: str | None) -> str:
+    if not isinstance(iso_ts, str):
+        return ""
+    raw = iso_ts.strip()
+    if not raw:
+        return ""
+    dt = _parse_iso(raw)
+    if dt is None:
+        return raw
+    try:
+        return dt.astimezone().isoformat(timespec="seconds")
+    except Exception:
+        return raw
+
+
 def _is_future(iso_ts: str | None) -> bool:
     dt = _parse_iso(iso_ts)
     return bool(dt and dt > datetime.now(timezone.utc))
+
+
+def _stall_sig_cleared_by_author(stall_sig: str, author: str) -> bool:
+    """Return True if a post by `author` should reset swarm stall tracking."""
+    sig = (stall_sig or "").strip()
+    if not sig:
+        return True
+    if sig.startswith(("deadlock:", "unaddressed:")):
+        return True
+    parts = sig.split(":")
+    if len(parts) >= 2 and parts[0] in ("spawning", "active", "waiting_mention"):
+        return parts[1] == author
+    return True
 
 
 def normalize_handle(raw: str) -> str:
@@ -146,23 +188,31 @@ class SwarmStore:
         self._init_db()
 
     @contextmanager
-    def _connect(self):
-        conn = sqlite3.connect(str(self.db_path), timeout=15.0)
+    def _connect(self, *, immediate: bool = False):
+        conn = sqlite3.connect(
+            str(self.db_path),
+            timeout=15.0,
+            isolation_level=None if immediate else "",
+        )
         conn.row_factory = sqlite3.Row
         try:
-            conn.execute("PRAGMA journal_mode=WAL;")
             conn.execute("PRAGMA busy_timeout=10000;")
             conn.execute("PRAGMA foreign_keys=ON;")
+            if immediate:
+                conn.execute("BEGIN IMMEDIATE;")
             yield conn
-            conn.commit()
+            if conn.in_transaction:
+                conn.commit()
         except Exception:
-            conn.rollback()
+            if conn.in_transaction:
+                conn.rollback()
             raise
         finally:
             conn.close()
 
     def _init_db(self) -> None:
         with self._connect() as conn:
+            conn.execute("PRAGMA journal_mode=WAL;")
             conn.executescript(
                 """
                 CREATE TABLE IF NOT EXISTS swarms (
@@ -263,7 +313,7 @@ class SwarmStore:
             "open_in_new_window": bool(row["open_in_new_window"]) if "open_in_new_window" in row.keys() else False,
             "last_read_post_id": int(row["last_read_post_id"] or 0),
             "unread_hint": max(0, int(max_post_id) - int(row["last_read_post_id"] or 0)),
-            "locked_until": locked_until,
+            "locked_until": _to_local_iso(locked_until),
             "created_at": _to_local_iso(row["created_at"]),
             "updated_at": _to_local_iso(row["updated_at"]),
         }
@@ -285,8 +335,10 @@ class SwarmStore:
         if swarm_id and swarm_id.strip():
             return conn.execute("SELECT * FROM swarms WHERE id = ?", (swarm_id.strip(),)).fetchone()
         if active_only:
-            return conn.execute("SELECT * FROM swarms WHERE status = 'ACTIVE' ORDER BY datetime(updated_at) DESC LIMIT 1").fetchone()
-        return conn.execute("SELECT * FROM swarms ORDER BY datetime(updated_at) DESC LIMIT 1").fetchone()
+            return conn.execute(
+                "SELECT * FROM swarms WHERE status = 'ACTIVE' ORDER BY datetime(updated_at) DESC, rowid DESC LIMIT 1"
+            ).fetchone()
+        return conn.execute("SELECT * FROM swarms ORDER BY datetime(updated_at) DESC, rowid DESC LIMIT 1").fetchone()
 
     def create_swarm(
         self,
@@ -307,7 +359,7 @@ class SwarmStore:
         if not workers or not isinstance(workers, list):
             raise ValueError("workers must be a non-empty list of worker specs")
 
-        slots = [s.strip().strip("/") for s in (account_slots or ["u/0"]) if str(s).strip()]
+        slots = [s.strip().strip("/") for s in _normalize_str_list(account_slots or ["u/0"]) if s.strip().strip("/")]
         if not slots:
             slots = ["u/0"]
 
@@ -334,12 +386,12 @@ class SwarmStore:
                 role = "worker"
 
             brief = str(spec.get("brief") or "").strip()
-            owned = [str(p).strip() for p in (spec.get("owned_paths") or []) if str(p).strip()]
-            forbidden = [str(p).strip() for p in (spec.get("forbidden_paths") or []) if str(p).strip()]
+            owned = _normalize_str_list(spec.get("owned_paths"))
+            forbidden = _normalize_str_list(spec.get("forbidden_paths"))
             verify_cmd = str(spec.get("verify_cmd") or "").strip()
             slot = str(spec.get("account_slot") or slots[idx % len(slots)]).strip().strip("/") or "u/0"
 
-            want_wt = bool(spec.get("use_worktree", use_worktrees)) and role != "monitor"
+            want_wt = _as_bool(spec.get("use_worktree"), use_worktrees) and role != "monitor"
             wt_path = ""
             wt_branch = ""
             if want_wt and repo_clean:
@@ -359,7 +411,7 @@ class SwarmStore:
                     "worktree_path": wt_path,
                     "branch": wt_branch,
                     "account_slot": slot,
-                    "open_in_new_window": bool(spec.get("open_in_new_window", False)),
+                    "open_in_new_window": _as_bool(spec.get("open_in_new_window"), False),
                 }
             )
 
@@ -384,7 +436,7 @@ class SwarmStore:
                 }
             )
 
-        with self._connect() as conn:
+        with self._connect(immediate=True) as conn:
             conn.execute(
                 """
                 INSERT INTO swarms (
@@ -507,21 +559,61 @@ class SwarmStore:
         if role_clean not in VALID_ROLES or role_clean == "coordinator":
             role_clean = "worker"
 
-        owned = [str(p).strip() for p in (owned_paths or []) if str(p).strip()]
-        forbidden = [str(p).strip() for p in (forbidden_paths or []) if str(p).strip()]
+        owned = _normalize_str_list(owned_paths)
+        forbidden = _normalize_str_list(forbidden_paths)
         verify_clean = (verify_cmd or "").strip()
-        now = _utc_now()
 
+        # Phase 1: Read-only lookup to resolve swarm_id, repo_root, and sub_handle
+        # so we never hold a SQLite write lock across a slow `git worktree add` subprocess.
         with self._connect() as conn:
-            srow = self._resolve_swarm_row(conn, swarm_id, active_only=(swarm_id is None))
+            srow_pre = self._resolve_swarm_row(conn, swarm_id, active_only=(swarm_id is None))
+            if srow_pre is not None and srow_pre["status"] != "ACTIVE":
+                raise ValueError(f"Swarm '{srow_pre['id']}' is {srow_pre['status']}, cannot delegate new subagents.")
+            if srow_pre is None:
+                pre_sid = f"sw_{secrets.token_hex(4)}"
+                pre_repo = (repo_root or "").strip() or os.environ.get("GEMBRIDGE_LOOP_DEFAULT_CWD", "").strip()
+                pre_base = (base_branch or "").strip()
+                pre_handles = {parent}
+            else:
+                pre_sid = srow_pre["id"]
+                pre_repo = (repo_root or "").strip() or srow_pre["repo_root"]
+                pre_base = (base_branch or "").strip() or srow_pre["base_branch"]
+                pre_handles = {
+                    r["handle"]
+                    for r in conn.execute("SELECT handle FROM swarm_members WHERE swarm_id = ?", (pre_sid,)).fetchall()
+                }
+                pre_handles.add(parent)
+
+        if (handle or "").strip():
+            sub_handle = normalize_handle(handle)
+            if sub_handle in pre_handles:
+                raise ValueError(f"Member @{sub_handle} already exists in swarm {pre_sid}")
+        else:
+            sub_handle = f"sub-{role_clean}-{secrets.token_hex(2)}"
+            while sub_handle in pre_handles:
+                sub_handle = f"sub-{role_clean}-{secrets.token_hex(2)}"
+
+        wt_path = ""
+        wt_branch = ""
+        wt_note = ""
+        if use_worktree and role_clean != "monitor" and pre_repo:
+            wt_path, wt_branch, wt_err = _try_create_worktree(pre_repo, pre_sid, sub_handle, pre_base)
+            if wt_err:
+                wt_note = f"Worktree skipped ({wt_err})"
+
+        now = _utc_now()
+        # Phase 2: Commit atomically under BEGIN IMMEDIATE
+        with self._connect(immediate=True) as conn:
+            lookup_sid = swarm_id if (swarm_id and swarm_id.strip()) else (pre_sid if srow_pre is not None else None)
+            srow = self._resolve_swarm_row(conn, lookup_sid, active_only=(lookup_sid is None))
             if srow is not None and srow["status"] != "ACTIVE":
                 raise ValueError(f"Swarm '{srow['id']}' is {srow['status']}, cannot delegate new subagents.")
 
             if srow is None:
                 # Auto-create a lightweight delegation swarm so any agent can delegate in 1 call
-                sid = f"sw_{secrets.token_hex(4)}"
-                repo_clean = (repo_root or "").strip() or os.environ.get("GEMBRIDGE_LOOP_DEFAULT_CWD", "").strip()
-                base_clean = (base_branch or "").strip()
+                sid = pre_sid
+                repo_clean = pre_repo
+                base_clean = pre_base
                 slots = [account_slot.strip().strip("/")] if (account_slot or "").strip() else ["u/0"]
                 title_clean = f"Delegation: {brief_clean[:48]}"
                 conn.execute(
@@ -581,24 +673,14 @@ class SwarmStore:
                 r["handle"]
                 for r in conn.execute("SELECT handle FROM swarm_members WHERE swarm_id = ?", (sid,)).fetchall()
             }
-            if (handle or "").strip():
-                sub_handle = normalize_handle(handle)
-                if sub_handle in existing_handles:
+            if sub_handle in existing_handles:
+                if (handle or "").strip():
                     raise ValueError(f"Member @{sub_handle} already exists in swarm {sid}")
-            else:
-                sub_handle = f"sub-{role_clean}-{secrets.token_hex(2)}"
                 while sub_handle in existing_handles:
                     sub_handle = f"sub-{role_clean}-{secrets.token_hex(2)}"
 
             # Leave account_slot empty if not specified so extension can round-robin across all detected >2 accounts
             slot_clean = (account_slot or "").strip().strip("/")
-            wt_path = ""
-            wt_branch = ""
-            wt_note = ""
-            if use_worktree and role_clean != "monitor" and repo_clean:
-                wt_path, wt_branch, wt_err = _try_create_worktree(repo_clean, sid, sub_handle, base_clean)
-                if wt_err:
-                    wt_note = f"Worktree skipped ({wt_err})"
 
             member_id = f"sm_{secrets.token_hex(4)}"
             conn.execute(
@@ -693,7 +775,7 @@ class SwarmStore:
     ) -> dict[str, Any]:
         h = normalize_handle(handle)
         now = _utc_now()
-        with self._connect() as conn:
+        with self._connect(immediate=True) as conn:
             row = conn.execute(
                 "SELECT * FROM swarm_members WHERE swarm_id = ? AND handle = ?",
                 (swarm_id, h),
@@ -724,7 +806,8 @@ class SwarmStore:
     ) -> dict[str, Any]:
         h = normalize_handle(handle)
         lim = max(1, min(int(limit), 100))
-        with self._connect() as conn:
+        lease_sec = max(0, min(int(claim_lease_sec or 0), 3600))
+        with self._connect(immediate=(lease_sec > 0)) as conn:
             srow = self._resolve_swarm_row(conn, swarm_id, active_only=(swarm_id is None))
             if srow is None:
                 return {"ok": False, "status": "IDLE", "error": "No matching swarm found."}
@@ -746,9 +829,9 @@ class SwarmStore:
                 (sid, min(lim, 20)),
             ).fetchall()
             max_post_id = int(recent_rows[0]["id"]) if recent_rows else last_read
+            new_last_read = int(unread_rows[-1]["id"]) if unread_rows else last_read
 
             now = _utc_now()
-            lease_sec = max(0, min(int(claim_lease_sec or 0), 3600))
             if lease_sec > 0 and srow["status"] == "ACTIVE" and mrow["status"] != "KILLED":
                 new_lock = _utc_after(lease_sec)
                 new_status = "ACTIVE" if mrow["status"] == "SPAWNING" else mrow["status"]
@@ -758,12 +841,12 @@ class SwarmStore:
                     SET status = ?, last_read_post_id = ?, locked_until = ?, updated_at = ?
                     WHERE id = ?
                     """,
-                    (new_status, max_post_id, new_lock, now, mrow["id"]),
+                    (new_status, new_last_read, new_lock, now, mrow["id"]),
                 )
                 mrow = conn.execute("SELECT * FROM swarm_members WHERE id = ?", (mrow["id"],)).fetchone()
 
             roster_rows = conn.execute(
-                "SELECT * FROM swarm_members WHERE swarm_id = ? ORDER BY datetime(created_at) ASC",
+                "SELECT * FROM swarm_members WHERE swarm_id = ? ORDER BY datetime(created_at) ASC, rowid ASC",
                 (sid,),
             ).fetchall()
 
@@ -818,7 +901,7 @@ class SwarmStore:
 
         now = _utc_now()
         woken: list[str] = []
-        with self._connect() as conn:
+        with self._connect(immediate=True) as conn:
             srow = self._resolve_swarm_row(conn, swarm_id, active_only=(swarm_id is None))
             if srow is None:
                 return {"ok": False, "error": "No active or matching swarm found."}
@@ -866,7 +949,7 @@ class SwarmStore:
                         continue
                     should_wake = (
                         wake_all
-                        or (wake_workers and mr["role"] != "coordinator")
+                        or (wake_workers and mr["role"] not in ("coordinator", "monitor"))
                         or (mh in mention_set)
                     )
                     if should_wake:
@@ -876,7 +959,8 @@ class SwarmStore:
                         )
                         woken.append(mh)
 
-            if author not in ("monitor", "system"):
+            cur_stall_sig = srow["stall_signature"] if "stall_signature" in srow.keys() else ""
+            if author not in ("monitor", "system") and _stall_sig_cleared_by_author(cur_stall_sig, author):
                 conn.execute(
                     "UPDATE swarms SET updated_at = ?, stall_notified_at = '', stall_alert_count = 0, stall_signature = '' WHERE id = ?",
                     (now, sid),
@@ -907,7 +991,7 @@ class SwarmStore:
     ) -> dict[str, Any]:
         h = normalize_handle(handle)
         now = _utc_now()
-        with self._connect() as conn:
+        with self._connect(immediate=True) as conn:
             srow = self._resolve_swarm_row(conn, swarm_id, active_only=(swarm_id is None))
             if srow is None:
                 return {"ok": False, "error": "No active or matching swarm found."}
@@ -944,7 +1028,7 @@ class SwarmStore:
                         mh = mr["handle"]
                         if mh == h:
                             continue
-                        if wake_all or (wake_workers and mr["role"] != "coordinator") or (mh in mention_set):
+                        if wake_all or (wake_workers and mr["role"] not in ("coordinator", "monitor")) or (mh in mention_set):
                             conn.execute(
                                 "UPDATE swarm_members SET status = 'ACTIVE', locked_until = '', updated_at = ? WHERE id = ?",
                                 (now, mr["id"]),
@@ -979,7 +1063,7 @@ class SwarmStore:
         h = normalize_handle(handle)
         now = _utc_now()
         reason_clean = (reason or "Killed by coordinator").strip()
-        with self._connect() as conn:
+        with self._connect(immediate=True) as conn:
             srow = self._resolve_swarm_row(conn, swarm_id, active_only=(swarm_id is None))
             if srow is None:
                 return {"ok": False, "error": "No matching swarm found."}
@@ -1016,7 +1100,7 @@ class SwarmStore:
             st = "STOPPED"
         now = _utc_now()
         reason_clean = (reason or "Stopped by user").strip()
-        with self._connect() as conn:
+        with self._connect(immediate=True) as conn:
             srow = self._resolve_swarm_row(conn, swarm_id, active_only=(swarm_id is None))
             if srow is None:
                 return {"ok": False, "error": "No active or matching swarm found."}
@@ -1060,12 +1144,12 @@ class SwarmStore:
         """
         now_dt = datetime.now().astimezone()
         now = now_dt.isoformat(timespec="seconds")
-        with self._connect() as conn:
+        with self._connect(immediate=True) as conn:
             srow = conn.execute("SELECT * FROM swarms WHERE id = ?", (swarm_id,)).fetchone()
             if srow is None or srow["status"] != "ACTIVE":
                 return False
             members = conn.execute(
-                "SELECT * FROM swarm_members WHERE swarm_id = ? AND status != 'KILLED' ORDER BY datetime(created_at) ASC",
+                "SELECT * FROM swarm_members WHERE swarm_id = ? AND status != 'KILLED' ORDER BY datetime(created_at) ASC, rowid ASC",
                 (swarm_id,),
             ).fetchall()
             if not members:
@@ -1146,7 +1230,7 @@ class SwarmStore:
                     mention_seq = _last_mention_seq(m["handle"])
                     author_seq = _last_author_seq(m["handle"])
                     if mention_seq > author_seq or latest_post_id > int(m["last_read_post_id"] or 0):
-                        ref_seq = mention_seq or latest_post_id
+                        ref_seq = mention_seq if mention_seq > author_seq else latest_post_id
                         since = _hhmm(m["updated_at"])
                         stall_sig = f"active:{m['handle']}:{ref_seq}"
                         primary_target = m
@@ -1261,10 +1345,13 @@ class SwarmStore:
                     """,
                     (swarm_id, json.dumps([target_row["handle"]]), msg_body, now),
                 )
-                conn.execute(
-                    "UPDATE swarm_members SET status = 'ACTIVE', locked_until = '', updated_at = ? WHERE id = ?",
-                    (now, target_row["id"]),
-                )
+                # Only flip WAITING -> ACTIVE; never clear an active BUSY lease or clobber
+                # an already-ACTIVE stalled member's true idle updated_at timestamp.
+                if target_row["status"] == "WAITING":
+                    conn.execute(
+                        "UPDATE swarm_members SET status = 'ACTIVE', locked_until = '', updated_at = ? WHERE id = ?",
+                        (now, target_row["id"]),
+                    )
 
             conn.execute(
                 "UPDATE swarms SET stall_notified_at = ?, stall_alert_count = ?, stall_signature = ?, updated_at = ? WHERE id = ?",
@@ -1293,7 +1380,7 @@ class SwarmStore:
                 return {"ok": True, "status": "IDLE", "swarm": None, "members": [], "posts": [], "edges": []}
             sid = srow["id"]
             member_rows = conn.execute(
-                "SELECT * FROM swarm_members WHERE swarm_id = ? ORDER BY datetime(created_at) ASC",
+                "SELECT * FROM swarm_members WHERE swarm_id = ? ORDER BY datetime(created_at) ASC, rowid ASC",
                 (sid,),
             ).fetchall()
             post_rows = conn.execute(
@@ -1392,12 +1479,12 @@ class SwarmStore:
         with self._connect() as conn:
             if status and status.strip().upper() in ("ACTIVE", "DONE", "STOPPED"):
                 rows = conn.execute(
-                    "SELECT * FROM swarms WHERE status = ? ORDER BY datetime(updated_at) DESC LIMIT ?",
+                    "SELECT * FROM swarms WHERE status = ? ORDER BY datetime(updated_at) DESC, rowid DESC LIMIT ?",
                     (status.strip().upper(), lim),
                 ).fetchall()
             else:
                 rows = conn.execute(
-                    "SELECT * FROM swarms ORDER BY datetime(updated_at) DESC LIMIT ?",
+                    "SELECT * FROM swarms ORDER BY datetime(updated_at) DESC, rowid DESC LIMIT ?",
                     (lim,),
                 ).fetchall()
             out: list[dict[str, Any]] = []

@@ -304,6 +304,209 @@ def test_stall_all_waiting_and_dedicated_monitor() -> None:
         assert "unaddressed:" in st["posts"][-1]["body"]
 
 
+def test_mcp_swarm_arg_coercion_schema_and_pagination() -> None:
+    from server import TOOLS
+
+    swarm_create_tool = next(t for t in TOOLS if t["name"] == "swarm_create")
+    worker_props = swarm_create_tool["inputSchema"]["properties"]["workers"]["items"]["properties"]
+    assert "open_in_new_window" in worker_props
+
+    with tempfile.TemporaryDirectory() as tmp:
+        db = Path(tmp) / "mcp_swarm.db"
+        lstore = LoopStore(db)
+        sstore = SwarmStore(db)
+
+        # String "false" for open_in_new_window/use_worktree and single-string owned_paths must not break
+        c_res = _handle_tool_call(
+            lstore,
+            sstore,
+            "swarm_create",
+            {
+                "title": "Coercion Test",
+                "goal": "Verify MCP arg coercion",
+                "workers": [
+                    {
+                        "handle": "dev",
+                        "brief": "Do work",
+                        "owned_paths": "loop/server.py",
+                        "open_in_new_window": "false",
+                        "use_worktree": "false",
+                    }
+                ],
+            },
+        )
+        assert c_res["isError"] is False, c_res
+        cdata = json.loads(c_res["content"][0]["text"])
+        sid = cdata["swarm"]["swarm_id"]
+        dev = next(m for m in cdata["members"] if m["handle"] == "dev")
+        assert dev["owned_paths"] == ["loop/server.py"]
+        assert dev["open_in_new_window"] is False
+
+        sstore.ack_spawn(swarm_id=sid, handle="dev", chat_path="/u/0/app/dev1", account_slot="u/0")
+
+        # swarm_post with park="false" must NOT park the author
+        p_res = _handle_tool_call(
+            lstore,
+            sstore,
+            "swarm_post",
+            {"swarm_id": sid, "handle": "dev", "body": "Working on it", "park": "false"},
+        )
+        assert p_res["isError"] is False
+        pdata = json.loads(p_res["content"][0]["text"])
+        assert pdata["author_parked"] is False
+        dev_after = next(m for m in sstore.get_swarm_state(swarm_id=sid)["members"] if m["handle"] == "dev")
+        assert dev_after["status"] == "ACTIVE"
+
+        # Null integer args must not raise TypeError
+        for tname, targs in (
+            ("swarm_read", {"swarm_id": sid, "handle": "dev", "claim_lease_sec": None, "limit": None}),
+            ("swarm_status", {"swarm_id": sid, "post_limit": None}),
+            ("swarm_list", {"limit": None}),
+        ):
+            r = _handle_tool_call(lstore, sstore, tname, targs)
+            assert r["isError"] is False, f"{tname} failed on None arg: {r}"
+
+        # Pagination: read_board with limit=2 must NOT skip unread posts #3..#5
+        for i in range(5):
+            sstore.post_message(swarm_id=sid, author_handle="coordinator", body=f"Msg {i + 1}")
+        r1 = sstore.read_board(swarm_id=sid, handle="dev", limit=2)
+        assert len(r1["unread_posts"]) == 2
+        r2 = sstore.read_board(swarm_id=sid, handle="dev", limit=2)
+        assert len(r2["unread_posts"]) == 2
+        r3 = sstore.read_board(swarm_id=sid, handle="dev", limit=2)
+        assert len(r3["unread_posts"]) == 1
+
+        # swarm_stop with explicit null status must default to DONE (not STOPPED)
+        st_res = _handle_tool_call(lstore, sstore, "swarm_stop", {"swarm_id": sid, "status": None})
+        assert st_res["isError"] is False
+        assert json.loads(st_res["content"][0]["text"])["status"] == "DONE"
+
+
+def test_check_stall_edge_cases_and_concurrency() -> None:
+    import concurrent.futures
+    from datetime import datetime, timedelta
+
+    with tempfile.TemporaryDirectory() as tmp:
+        store = SwarmStore(Path(tmp) / "stall_edges.db")
+        created = store.create_swarm(
+            title="Stall Edge Cases",
+            goal="Verify busy lease preservation, no cross-worker stall reset, @workers monitor exclusion, and concurrency",
+            workers=[
+                {"handle": "healthy", "brief": "Healthy worker"},
+                {"handle": "stuck", "brief": "Stuck worker"},
+            ],
+            include_monitor=True,
+        )
+        sid = created["swarm"]["swarm_id"]
+        store.ack_spawn(swarm_id=sid, handle="healthy", chat_path="/u/0/app/h1", account_slot="u/0")
+        store.ack_spawn(swarm_id=sid, handle="monitor", chat_path="/u/0/app/m1", account_slot="u/0")
+        store.park_member(swarm_id=sid, handle="healthy")
+        store.park_member(swarm_id=sid, handle="monitor")
+
+        # @workers must wake @healthy (worker) but NOT @monitor (role=monitor)
+        pw = store.post_message(swarm_id=sid, author_handle="coordinator", body="@workers please sync")
+        assert "healthy" in pw["woken_members"]
+        assert "monitor" not in pw["woken_members"]
+
+        # Make @coordinator BUSY (active lease) and @stuck timed out in SPAWNING
+        old_ts = (datetime.now().astimezone() - timedelta(seconds=150)).isoformat(timespec="seconds")
+        future_lock = (datetime.now().astimezone() + timedelta(seconds=300)).isoformat(timespec="seconds")
+        with store._connect(immediate=True) as conn:
+            conn.execute(
+                "UPDATE swarm_members SET updated_at = ? WHERE swarm_id = ? AND handle = 'stuck'",
+                (old_ts, sid),
+            )
+            conn.execute(
+                "UPDATE swarm_members SET status = 'ACTIVE', locked_until = ? WHERE swarm_id = ? AND handle = 'coordinator'",
+                (future_lock, sid),
+            )
+            # Park monitor as KILLED so watchdog posts directly to @coordinator
+            conn.execute(
+                "UPDATE swarm_members SET status = 'KILLED' WHERE swarm_id = ? AND handle = 'monitor'",
+                (sid,),
+            )
+
+        # Concurrent check_stall calls must serialize cleanly and trigger strictly once
+        with concurrent.futures.ThreadPoolExecutor(max_workers=4) as ex:
+            results = list(ex.map(lambda _: store.check_stall(sid, stall_sec=180, spawn_timeout_sec=90), range(4)))
+        assert results.count(True) == 1, f"Expected strictly 1 stall trigger, got {results}"
+
+        # @coordinator's BUSY lease must NOT have been wiped by check_stall
+        coord_after = next(m for m in store.get_swarm_state(swarm_id=sid)["members"] if m["handle"] == "coordinator")
+        assert coord_after["status"] == "BUSY"
+
+        # A post from @healthy must NOT reset @stuck's stall cooldown / alert count!
+        store.post_message(swarm_id=sid, author_handle="healthy", body="I am making progress")
+        assert store.check_stall(sid, stall_sec=180, spawn_timeout_sec=90) is False
+
+        # Test ref_seq uses latest_post_id (not stale answered mention_seq) when ACTIVE worker has unread posts
+        store.ack_spawn(swarm_id=sid, handle="stuck", chat_path="/u/0/app/s1", account_slot="u/0")
+        store.post_message(swarm_id=sid, author_handle="stuck", body="Answering my brief")
+        p_new = store.post_message(swarm_id=sid, author_handle="healthy", body="General update without mention")
+        latest_id = p_new["post"]["id"]
+        old_ts2 = (datetime.now().astimezone() - timedelta(seconds=300)).isoformat(timespec="seconds")
+        with store._connect(immediate=True) as conn:
+            conn.execute(
+                "UPDATE swarm_members SET status = 'ACTIVE', locked_until = '', updated_at = ? WHERE swarm_id = ? AND handle = 'stuck'",
+                (old_ts2, sid),
+            )
+            conn.execute(
+                "UPDATE swarms SET stall_notified_at = '', stall_alert_count = 0, stall_signature = '' WHERE id = ?",
+                (sid,),
+            )
+        assert store.check_stall(sid, stall_sec=180) is True
+        st_final = store.get_swarm_state(swarm_id=sid)
+        assert f"#{latest_id}" in st_final["posts"][-1]["body"], st_final["posts"][-1]["body"]
+
+
+def test_bridge_swarm_errors_and_ui_xss_hardening() -> None:
+    import urllib.error
+    from swarm_ui import SWARM_UI_HTML
+
+    # Verify XSS hardening & @workers graph support in SWARM_UI_HTML
+    assert ".replace(/'/g, \"&#39;\")" in SWARM_UI_HTML
+    assert "onclick=\"killMember(" not in SWARM_UI_HTML
+    assert "data-kill-handle=" in SWARM_UI_HTML
+    assert "function safeClass(" in SWARM_UI_HTML
+    assert 'dst === "workers"' in SWARM_UI_HTML
+
+    with tempfile.TemporaryDirectory() as tmp:
+        db = Path(tmp) / "bridge_swarm_err.db"
+        lstore = LoopStore(db)
+        sstore = SwarmStore(db)
+
+        class TestHandler(BridgeHandler):
+            pass
+
+        TestHandler.store = lstore
+        TestHandler.swarm_store = sstore
+        srv = ReuseThreadingHTTPServer(("127.0.0.1", 0), TestHandler)
+        port = srv.server_address[1]
+        th = threading.Thread(target=srv.serve_forever, daemon=True)
+        th.start()
+        try:
+            def post_err(path: str, payload: dict) -> tuple[int, dict]:
+                r = urllib.request.Request(
+                    f"http://127.0.0.1:{port}{path}",
+                    data=json.dumps(payload).encode("utf-8"),
+                    method="POST",
+                    headers={"Content-Type": "application/json"},
+                )
+                try:
+                    with urllib.request.urlopen(r, timeout=5) as resp:
+                        return resp.status, json.loads(resp.read().decode("utf-8"))
+                except urllib.error.HTTPError as err:
+                    return err.code, json.loads(err.read().decode("utf-8"))
+
+            c1, b1 = post_err("/swarm/next", {"swarm_id": "sw_1234", "handle": "!!!"})
+            assert c1 == 400 and b1["ok"] is False
+            c2, b2 = post_err("/swarm/spawn-ack", {"swarm_id": "sw_1234", "handle": "!!!"})
+            assert c2 == 400 and b2["ok"] is False
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+
 if __name__ == "__main__":
     test_adhoc_delegate_and_parent_wakeup()
     test_bridge_swarm_delegate_endpoint()
@@ -311,4 +514,7 @@ if __name__ == "__main__":
     test_stall_unresponsive_active_member_escalation_and_cap()
     test_stall_spawning_timeout()
     test_stall_all_waiting_and_dedicated_monitor()
+    test_mcp_swarm_arg_coercion_schema_and_pagination()
+    test_check_stall_edge_cases_and_concurrency()
+    test_bridge_swarm_errors_and_ui_xss_hardening()
     print("ALL SWARM TESTS PASSED")

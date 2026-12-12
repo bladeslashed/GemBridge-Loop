@@ -36,29 +36,41 @@ def _utc_after(seconds: int) -> str:
     return (datetime.now().astimezone() + timedelta(seconds=max(0, int(seconds)))).isoformat(timespec="seconds")
 
 
-def _to_local_iso(iso_ts: str | None) -> str:
-    raw = (iso_ts or "").strip()
+def _parse_iso(iso_ts: str | None) -> datetime | None:
+    if not isinstance(iso_ts, str):
+        return None
+    raw = iso_ts.strip()
     if not raw:
-        return ""
+        return None
+    if raw.endswith(("Z", "z")):
+        raw = raw[:-1] + "+00:00"
     try:
         dt = datetime.fromisoformat(raw)
         if dt.tzinfo is None:
             dt = dt.replace(tzinfo=timezone.utc)
+        return dt
+    except Exception:
+        return None
+
+
+def _to_local_iso(iso_ts: str | None) -> str:
+    if not isinstance(iso_ts, str):
+        return ""
+    raw = iso_ts.strip()
+    if not raw:
+        return ""
+    dt = _parse_iso(raw)
+    if dt is None:
+        return raw
+    try:
         return dt.astimezone().isoformat(timespec="seconds")
     except Exception:
         return raw
 
 
 def _is_future(iso_ts: str | None) -> bool:
-    if not iso_ts:
-        return False
-    try:
-        dt = datetime.fromisoformat(iso_ts)
-        if dt.tzinfo is None:
-            dt = dt.replace(tzinfo=timezone.utc)
-        return dt > datetime.now(timezone.utc)
-    except Exception:
-        return False
+    dt = _parse_iso(iso_ts)
+    return bool(dt and dt > datetime.now(timezone.utc))
 
 
 def resolve_db_path(db_path: str | Path | None = None) -> Path:
@@ -77,23 +89,31 @@ class LoopStore:
         self._init_db()
 
     @contextmanager
-    def _connect(self):
-        conn = sqlite3.connect(str(self.db_path), timeout=15.0)
+    def _connect(self, *, immediate: bool = False):
+        conn = sqlite3.connect(
+            str(self.db_path),
+            timeout=15.0,
+            isolation_level=None if immediate else "",
+        )
         conn.row_factory = sqlite3.Row
         try:
-            conn.execute("PRAGMA journal_mode=WAL;")
             conn.execute("PRAGMA busy_timeout=10000;")
             conn.execute("PRAGMA foreign_keys=ON;")
+            if immediate:
+                conn.execute("BEGIN IMMEDIATE;")
             yield conn
-            conn.commit()
+            if conn.in_transaction:
+                conn.commit()
         except Exception:
-            conn.rollback()
+            if conn.in_transaction:
+                conn.rollback()
             raise
         finally:
             conn.close()
 
     def _init_db(self) -> None:
         with self._connect() as conn:
+            conn.execute("PRAGMA journal_mode=WAL;")
             conn.executescript(
                 """
                 CREATE TABLE IF NOT EXISTS loops (
@@ -293,7 +313,7 @@ class LoopStore:
         loop_id = f"lp_{secrets.token_hex(4)}"
         now = _utc_now()
 
-        with self._connect() as conn:
+        with self._connect(immediate=True) as conn:
             conn.execute(
                 """
                 INSERT INTO loops (
@@ -383,7 +403,7 @@ class LoopStore:
             )
 
         # Phase 2: Re-read fresh row and commit atomically
-        with self._connect() as conn:
+        with self._connect(immediate=True) as conn:
             row = conn.execute("SELECT * FROM loops WHERE id = ?", (resolved_id,)).fetchone()
             if row is None:
                 return {
@@ -561,10 +581,11 @@ class LoopStore:
         return out
 
     def get_status(self, *, loop_id: str | None = None, claim_lease_sec: int = 600) -> dict[str, Any]:
-        with self._connect() as conn:
+        lease_sec = max(0, min(int(claim_lease_sec or 0), 3600))
+        with self._connect(immediate=(lease_sec > 0)) as conn:
             row = self._resolve_loop_row(conn, loop_id, active_only=(loop_id is None))
             active_rows = conn.execute(
-                "SELECT id, mode, title, iteration, max_iterations, updated_at FROM loops WHERE status = 'ACTIVE' ORDER BY datetime(updated_at) DESC"
+                "SELECT id, mode, title, iteration, max_iterations, updated_at FROM loops WHERE status = 'ACTIVE' ORDER BY datetime(updated_at) DESC, rowid DESC"
             ).fetchall()
             active_list = [dict(r) for r in active_rows]
 
@@ -586,7 +607,7 @@ class LoopStore:
 
             if row["status"] == "ACTIVE":
                 sleep_until = _to_local_iso(row["sleep_until"]) if "sleep_until" in row.keys() else ""
-                locked_until = row["locked_until"] if "locked_until" in row.keys() else ""
+                locked_until = _to_local_iso(row["locked_until"]) if "locked_until" in row.keys() else ""
                 if _is_future(sleep_until):
                     data["status"] = "SLEEPING"
                     data["loop_status"] = "ACTIVE"
@@ -604,7 +625,6 @@ class LoopStore:
                     )
                     return data
 
-                lease_sec = max(0, min(int(claim_lease_sec or 0), 3600))
                 if lease_sec > 0:
                     now_ts = _utc_now()
                     new_lock = _utc_after(lease_sec)
@@ -614,8 +634,8 @@ class LoopStore:
                         SET locked_until = ?, sleep_until = ''
                         WHERE id = ?
                           AND status = 'ACTIVE'
-                          AND (locked_until = '' OR datetime(locked_until) <= datetime(?))
-                          AND (sleep_until = '' OR datetime(sleep_until) <= datetime(?))
+                          AND (locked_until = '' OR datetime(locked_until) IS NULL OR datetime(locked_until) <= datetime(?))
+                          AND (sleep_until = '' OR datetime(sleep_until) IS NULL OR datetime(sleep_until) <= datetime(?))
                         """,
                         (new_lock, row["id"], now_ts, now_ts),
                     )
@@ -631,7 +651,7 @@ class LoopStore:
                             )
                             return data
                         data["status"] = "BUSY"
-                        data["locked_until"] = fresh["locked_until"] if fresh else locked_until
+                        data["locked_until"] = _to_local_iso(fresh["locked_until"]) if fresh else locked_until
                         data["loop_status"] = "ACTIVE"
                         data["directive"] = (
                             f"Loop '{row['id']}' is currently leased by another active run until {data['locked_until']}. "
@@ -667,7 +687,7 @@ class LoopStore:
         mins = max(1, min(int(15 if sleep_minutes is None else sleep_minutes), 720))
         now = _utc_now()
         until = _utc_after(mins * 60)
-        with self._connect() as conn:
+        with self._connect(immediate=True) as conn:
             row = self._resolve_loop_row(conn, loop_id, active_only=(loop_id is None))
             if row is None or row["status"] != "ACTIVE":
                 return {"ok": False, "status": row["status"] if row else "NOT_FOUND"}
@@ -686,7 +706,7 @@ class LoopStore:
     def set_continue_prompt(self, *, loop_id: str | None = None, continue_prompt: str = "") -> dict[str, Any]:
         now = _utc_now()
         prompt_clean = str(continue_prompt or "").replace("\x00", "").strip()[:MAX_CONTINUE_PROMPT_CHARS]
-        with self._connect() as conn:
+        with self._connect(immediate=True) as conn:
             row = self._resolve_loop_row(conn, loop_id, active_only=(loop_id is None))
             if row is None:
                 return {"ok": False, "status": "NOT_FOUND", "error": "No matching loop found."}
@@ -701,7 +721,7 @@ class LoopStore:
 
     def clear_sleep(self, *, loop_id: str | None = None) -> dict[str, Any]:
         now = _utc_now()
-        with self._connect() as conn:
+        with self._connect(immediate=True) as conn:
             row = self._resolve_loop_row(conn, loop_id, active_only=(loop_id is None))
             if row is None:
                 return {"ok": False, "status": "NOT_FOUND"}
@@ -717,7 +737,7 @@ class LoopStore:
     def stop_loop(self, *, loop_id: str | None = None, reason: str = "Stopped by user") -> dict[str, Any]:
         now = _utc_now()
         reason_clean = (reason or "Stopped by user").strip()
-        with self._connect() as conn:
+        with self._connect(immediate=True) as conn:
             row = self._resolve_loop_row(conn, loop_id, active_only=(loop_id is None))
             if row is None:
                 return {"ok": False, "status": "NOT_FOUND", "directive": "No active or matching loop to stop."}
@@ -734,7 +754,7 @@ class LoopStore:
     def stop_all(self, *, reason: str = "Stopped all loops by user") -> dict[str, Any]:
         now = _utc_now()
         reason_clean = (reason or "Stopped all loops by user").strip()
-        with self._connect() as conn:
+        with self._connect(immediate=True) as conn:
             cur = conn.execute(
                 "UPDATE loops SET status = 'STOPPED', stop_reason = ?, locked_until = '', sleep_until = '', updated_at = ? WHERE status = 'ACTIVE'",
                 (reason_clean, now),
@@ -747,12 +767,12 @@ class LoopStore:
         with self._connect() as conn:
             if status and status.strip().upper() in ("ACTIVE", "DONE", "STOPPED", "MAX_ITERATIONS"):
                 rows = conn.execute(
-                    "SELECT * FROM loops WHERE status = ? ORDER BY datetime(updated_at) DESC LIMIT ?",
+                    "SELECT * FROM loops WHERE status = ? ORDER BY datetime(updated_at) DESC, rowid DESC LIMIT ?",
                     (status.strip().upper(), lim),
                 ).fetchall()
             else:
                 rows = conn.execute(
-                    "SELECT * FROM loops ORDER BY datetime(updated_at) DESC LIMIT ?",
+                    "SELECT * FROM loops ORDER BY datetime(updated_at) DESC, rowid DESC LIMIT ?",
                     (lim,),
                 ).fetchall()
         return {
@@ -771,8 +791,8 @@ class LoopStore:
             ).fetchone()
         if active_only:
             return conn.execute(
-                "SELECT * FROM loops WHERE status = 'ACTIVE' ORDER BY datetime(updated_at) DESC LIMIT 1"
+                "SELECT * FROM loops WHERE status = 'ACTIVE' ORDER BY datetime(updated_at) DESC, rowid DESC LIMIT 1"
             ).fetchone()
         return conn.execute(
-            "SELECT * FROM loops ORDER BY datetime(updated_at) DESC LIMIT 1"
+            "SELECT * FROM loops ORDER BY datetime(updated_at) DESC, rowid DESC LIMIT 1"
         ).fetchone()
