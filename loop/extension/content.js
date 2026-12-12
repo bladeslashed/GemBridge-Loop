@@ -185,7 +185,7 @@
     const confirmRe =
       /^(?:confirm|allow|allow\s+once|always\s+allow|allow\s+always|allow\s+this\s+time|approve|approve\s*(?:&|and)\s*run|confirm\s*(?:&|and)\s*run|run|run\s+tool|continue|proceed|accept|yes,?\s*(?:allow|continue|proceed)|izinkan|izinkan\s+sekali|selalu\s+izinkan|setuju|konfirmasi)$/i;
     const cancelRe =
-      /^(?:cancel|deny|decline|reject|don'?t\s+allow|do\s+not\s+allow|never\s+allow|no|batal|tolak|jangan\s+izinkan)$/i;
+      /^(?:cancel|deny|decline|reject|don'?t\s+allow|do\s+not\s+allow|never\s+allow|skip|dismiss|no|batal|tolak|jangan\s+izinkan)$/i;
 
     const containers = [];
     for (const el of document.querySelectorAll(
@@ -737,13 +737,7 @@
         handledQuotaSignature = "";
       }
 
-      const gen = isGenerating();
       const now = Date.now();
-      if (gen) {
-        wasGenerating = true;
-        idleSince = 0;
-        return { ok: false, reason: "Gemini is currently generating" };
-      }
       // If background.js nudged us (fromAlarm=true), SQLite already transitioned back to ACTIVE
       // (either sleep expired or user manually woke via CLI/Viewer), so release bridge-backed cooldown.
       if (fromAlarm && cooldownBackedByBridge && localCooldownUntil > now) {
@@ -754,6 +748,22 @@
         const remSec = Math.ceil((localCooldownUntil - now) / 1000);
         return { ok: false, reason: `Rate-limit cooldown (${remSec}s)` };
       }
+
+      // Check confirmation cards BEFORE isGenerating()/SETTLE_MS/MIN_SEND_COOLDOWN_MS because
+      // Gemini keeps the Stop button / streaming indicator visible while paused on a tool approval card.
+      if (!force && hasPendingConfirmationCard()) {
+        if (!fromAlarm && document.hidden) {
+          sendRuntimeMessageOnce({ type: "REQUEST_CONFIRMATION_FOCUS" }).catch(() => {});
+        }
+        return { ok: false, waitingConfirmation: true, reason: "Waiting for user confirmation" };
+      }
+
+      const gen = isGenerating();
+      if (gen) {
+        wasGenerating = true;
+        idleSince = 0;
+        return { ok: false, reason: "Gemini is currently generating" };
+      }
       if (wasGenerating || idleSince === 0) {
         wasGenerating = false;
         idleSince = now;
@@ -762,6 +772,9 @@
           await new Promise((r) => setTimeout(r, 1500));
           if (normalizeChatPath(window.location.pathname) !== tickPath) {
             return { ok: false, reason: "Navigated away" };
+          }
+          if (!force && hasPendingConfirmationCard()) {
+            return { ok: false, waitingConfirmation: true, reason: "Waiting for user confirmation" };
           }
           if (isGenerating()) {
             wasGenerating = true;
@@ -772,10 +785,6 @@
       }
       if (!force && !fromAlarm && now - idleSince < SETTLE_MS) return { ok: false, reason: "Settling" };
       if (!force && now - lastSendAt < MIN_SEND_COOLDOWN_MS) return { ok: false, reason: "Cooldown" };
-
-      if (!force && hasPendingConfirmationCard()) {
-        return { ok: false, waitingConfirmation: true, reason: "Waiting for user confirmation" };
-      }
       const composer = findComposer();
       if (!composer) return { ok: false, reason: "Composer not found on page" };
       if (!force && composerHasDraft(composer)) return { ok: false, reason: "Draft text in composer" };
@@ -1133,15 +1142,16 @@
   async function handleSwarmTick(swarmId, handle) {
     if (!chrome.runtime?.id || sending || tickRunning) return { ok: false, reason: "Busy" };
     const tickPath = normalizeChatPath(window.location.pathname);
+    // Check confirmation cards BEFORE isGenerating()/cooldown so mid-turn tool approvals always surface.
+    if (hasPendingConfirmationCard()) {
+      return { ok: false, waitingConfirmation: true, reason: "Waiting for user confirmation" };
+    }
     if (isGenerating()) {
       wasGenerating = true;
       idleSince = 0;
       return { ok: false, reason: "Generating" };
     }
     if (Date.now() - lastSendAt < MIN_SEND_COOLDOWN_MS) return { ok: false, reason: "Cooldown" };
-    if (hasPendingConfirmationCard()) {
-      return { ok: false, waitingConfirmation: true, reason: "Waiting for user confirmation" };
-    }
     const composer = findComposer();
     if (!composer || composerHasDraft(composer)) return { ok: false, reason: "Composer unavailable or has draft" };
 
@@ -1193,6 +1203,14 @@
     if (msg && msg.type === "TRIGGER_SWARM_TICK") {
       handleSwarmTick(msg.swarmId, msg.handle).then((res) => sendResponse(res));
       return true;
+    }
+    if (msg && msg.type === "CHECK_CONFIRMATION") {
+      sendResponse({
+        ok: true,
+        waitingConfirmation: hasPendingConfirmationCard(),
+        generating: isGenerating()
+      });
+      return false;
     }
     if (msg && msg.type === "GET_PAGE_INFO") {
       sendResponse({

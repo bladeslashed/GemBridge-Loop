@@ -238,6 +238,7 @@ function loadBackgroundHarness({ storageInit = {}, tabs = [], fetchHandler = nul
   const injectedTabs = [];
   const activatedTabs = [];
   let onMessageListener = null;
+  let onActivatedListener = null;
 
   const chrome = {
     storage: {
@@ -284,6 +285,11 @@ function loadBackgroundHarness({ storageInit = {}, tabs = [], fetchHandler = nul
         Promise.resolve(sendMessageHandler ? sendMessageHandler(tabId, msg) : { ok: true }).then((resp) => cb(resp));
       },
       onUpdated: { addListener: () => {} },
+      onActivated: {
+        addListener: (fn) => {
+          onActivatedListener = fn;
+        },
+      },
       onRemoved: { addListener: () => {} },
     },
     windows: {
@@ -364,7 +370,16 @@ function loadBackgroundHarness({ storageInit = {}, tabs = [], fetchHandler = nul
   bg.focusQueue.settleMs = 0;
   bg.focusQueue.postSendMs = 0;
 
-  return { sandbox: bg, store, tabList, createdTabs, injectedTabs, activatedTabs, getOnMessage: () => onMessageListener };
+  return {
+    sandbox: bg,
+    store,
+    tabList,
+    createdTabs,
+    injectedTabs,
+    activatedTabs,
+    getOnMessage: () => onMessageListener,
+    getOnActivated: () => onActivatedListener,
+  };
 }
 
 async function testSendWithFocusFallbackStaleActiveAndWaitingConfirmation() {
@@ -399,7 +414,10 @@ async function testSendWithFocusFallbackStaleActiveAndWaitingConfirmation() {
       { id: 10, windowId: 1, url: "https://gemini.google.com/app/userchat01", active: true },
       { id: 20, windowId: 1, url: "https://gemini.google.com/app/workerchat1", active: false },
     ],
-    sendMessageHandler: () => ({ ok: false, waitingConfirmation: true, reason: "Waiting for user confirmation" }),
+    sendMessageHandler: (tabId) =>
+      tabId === 20
+        ? { ok: false, waitingConfirmation: true, reason: "Waiting for user confirmation" }
+        : { ok: true, waitingConfirmation: false },
   });
   const res2 = await sb2.sendWithFocusFallback(
     { id: 20, windowId: 1, active: true }, // stale active:true, live tab is active:false
@@ -838,6 +856,209 @@ async function testPopupTaskPathSupport() {
   assert.equal(sandbox.shortChatId("/u/1/task/abcdef123456"), "abcdef12");
 }
 
+async function testHoldPersistsAcrossDrainsAndDefersOtherTabsUntilPauseEnds() {
+  const focused = [];
+  let activeTab = 10;
+  const holdingTabs = new Set([20]);
+  const q = new FocusQueue(
+    {
+      getActiveTabId: async () => activeTab,
+      activateTab: async (tid) => {
+        activeTab = tid;
+        focused.push(tid);
+      },
+      isTabHolding: async (tid) => activeTab === tid && holdingTabs.has(tid),
+      sleep: async () => {},
+    },
+    { settleMs: 0, postSendMs: 0, holdCooldownMs: 60000 }
+  );
+
+  // Queue Tab 20 (hold) and Tab 21 (auto) in the same batch: Tab 21 must defer, NOT flash past Tab 20
+  const p1 = q.enqueue({ windowId: 1, tabId: 20, mode: "hold", reason: "confirm-a" });
+  const p2 = q.enqueue({ windowId: 1, tabId: 21, mode: "auto", reason: "send-b", run: async () => ({ ok: true }) });
+  const [r1, r2] = await Promise.all([p1, p2]);
+  assert.equal(r1.ok, true);
+  assert.equal(r2.ok, false);
+  assert.equal(r2.deferred, true);
+  assert.equal(r2.heldByTabId, 20);
+  assert.deepEqual(focused, [20]);
+  assert.equal(activeTab, 20);
+
+  // Subsequent poll while user is still paused on Tab 20 must also defer Tab 22
+  const r3 = await q.enqueue({ windowId: 1, tabId: 22, mode: "hold", reason: "confirm-c" });
+  assert.equal(r3.ok, false);
+  assert.equal(r3.deferred, true);
+  assert.equal(r3.heldByTabId, 20);
+  assert.deepEqual(focused, [20]);
+
+  // User clicks Allow on Tab 20 -> pause ends -> Tab 22 now focuses cleanly
+  holdingTabs.delete(20);
+  const r4 = await q.enqueue({ windowId: 1, tabId: 22, mode: "hold", reason: "confirm-c" });
+  assert.equal(r4.ok, true);
+  assert.deepEqual(focused, [20, 22]);
+  assert.equal(activeTab, 22);
+}
+
+async function testUserAlreadyOnConfirmingTabNotInterrupted() {
+  const focused = [];
+  let activeTab = 10;
+  let tab10Confirming = true;
+  const q = new FocusQueue(
+    {
+      getActiveTabId: async () => activeTab,
+      activateTab: async (tid) => {
+        activeTab = tid;
+        focused.push(tid);
+      },
+      isTabHolding: async (tid) => tid === 10 && tab10Confirming,
+      sleep: async () => {},
+    },
+    { settleMs: 0, postSendMs: 0 }
+  );
+
+  // Tab 10 was never enqueued, but user is already on it with an open confirmation card
+  const r1 = await q.enqueue({ windowId: 1, tabId: 20, mode: "auto", run: async () => ({ ok: true }) });
+  assert.equal(r1.ok, false);
+  assert.equal(r1.deferred, true);
+  assert.equal(r1.heldByTabId, 10);
+  assert.deepEqual(focused, []);
+
+  // Once user finishes confirming on Tab 10, Tab 20 focuses, runs, and restores Tab 10
+  tab10Confirming = false;
+  const r2 = await q.enqueue({ windowId: 1, tabId: 20, mode: "auto", run: async () => ({ ok: true }) });
+  assert.equal(r2.ok, true);
+  assert.deepEqual(focused, [20, 10]);
+  assert.equal(activeTab, 10);
+}
+
+async function testManualTabSwitchReleasesHoldAndClearCooldownAllowsNextCard() {
+  const focused = [];
+  let activeTab = 10;
+  let now = 1000;
+  const q = new FocusQueue(
+    {
+      getActiveTabId: async () => activeTab,
+      activateTab: async (tid) => {
+        activeTab = tid;
+        focused.push(tid);
+      },
+      sleep: async () => {},
+      now: () => now,
+    },
+    { settleMs: 0, postSendMs: 0, holdCooldownMs: 60000 }
+  );
+
+  await q.enqueue({ windowId: 1, tabId: 20, mode: "hold", reason: "confirm-1" });
+  assert.equal(activeTab, 20);
+
+  // User manually switches away to Tab 10 -> hold releases so Tab 21 can run, while Tab 20 stays in cooldown
+  activeTab = 10;
+  q.notifyUserActivatedTab(1, 10);
+  const rBlocked = await q.enqueue({ windowId: 1, tabId: 20, mode: "hold", reason: "same-card" });
+  assert.equal(rBlocked.skipped, true);
+
+  const rAuto = await q.enqueue({ windowId: 1, tabId: 21, mode: "auto", run: async () => ({ ok: true }) });
+  assert.equal(rAuto.ok, true);
+  assert.deepEqual(focused, [20, 21, 10]);
+
+  // Once Tab 20's first confirmation clears, clearHoldCooldown lets a NEW confirmation card focus immediately
+  now += 5000;
+  q.clearHoldCooldown(20);
+  const rSecond = await q.enqueue({ windowId: 1, tabId: 20, mode: "hold", reason: "confirm-2" });
+  assert.equal(rSecond.ok, true);
+  assert.deepEqual(focused, [20, 21, 10, 20]);
+}
+
+async function testBusyLoopAndSwarmTabsCheckedForConfirmationWhileSleepingSkipped() {
+  const sent = [];
+  const { sandbox, activatedTabs } = loadBackgroundHarness({
+    storageInit: {
+      bindings: {
+        "/app/busy_loop01": { loopId: "lp_busy0001", enabled: true, createdAt: Date.now() },
+        "/app/sleep_loop1": { loopId: "lp_sleep001", enabled: true, createdAt: Date.now() },
+      },
+    },
+    tabs: [
+      { id: 10, windowId: 1, url: "https://gemini.google.com/app/userchat01", active: true },
+      { id: 31, windowId: 1, url: "https://gemini.google.com/app/busy_loop01", active: false },
+      { id: 32, windowId: 1, url: "https://gemini.google.com/app/sleep_loop1", active: false },
+      { id: 41, windowId: 1, url: "https://gemini.google.com/app/swarm_busy1", active: false },
+      { id: 42, windowId: 1, url: "https://gemini.google.com/app/swarm_wait1", active: false },
+    ],
+    fetchHandler: async (url) => {
+      if (url.endsWith("/loops")) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            status: "BUSY",
+            loops: [
+              { loop_id: "lp_busy0001", status: "BUSY" },
+              { loop_id: "lp_sleep001", status: "SLEEPING" },
+            ],
+          }),
+        };
+      }
+      if (url.endsWith("/swarm/state")) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            swarm: { swarm_id: "sw_busy", title: "Busy Test", goal: "Test", status: "ACTIVE" },
+            members: [
+              { handle: "worker1", role: "worker", status: "BUSY", chat_path: "/app/swarm_busy1" },
+              { handle: "worker2", role: "worker", status: "WAITING", chat_path: "/app/swarm_wait1" },
+            ],
+          }),
+        };
+      }
+      return { ok: true, status: 200, json: async () => ({}) };
+    },
+    sendMessageHandler: (tabId, msg) => {
+      sent.push({ tabId, type: msg.type });
+      if (tabId === 31 && msg.type === "CHECK_CONFIRMATION") {
+        return { ok: true, waitingConfirmation: true };
+      }
+      if (tabId === 41 && msg.type === "CHECK_CONFIRMATION") {
+        return { ok: true, waitingConfirmation: true };
+      }
+      return { ok: true, waitingConfirmation: false };
+    },
+  });
+
+  await sandbox.nudgeBoundTabsIfReady();
+  assert.ok(sent.some((s) => s.tabId === 31 && s.type === "CHECK_CONFIRMATION"), "BUSY loop must be checked for confirmation");
+  assert.ok(!sent.some((s) => s.tabId === 32), "SLEEPING loop must never be checked or focused");
+  assert.deepEqual(activatedTabs, [31], "BUSY loop with confirmation card must be focused");
+
+  // Swarm BUSY worker is checked, but deferred while tab 31 is actively held for confirmation!
+  await sandbox.pollSwarmIfActive();
+  assert.ok(sent.some((s) => s.tabId === 41 && s.type === "CHECK_CONFIRMATION"), "BUSY swarm member must be checked");
+  assert.ok(!sent.some((s) => s.tabId === 42), "WAITING swarm member must never be checked");
+  assert.deepEqual(activatedTabs, [31], "Must not steal focus from held tab 31 while confirmation card is still open");
+}
+
+async function testConfirmationDetectedDuringGeneratingInContent() {
+  const h = loadContentHarness();
+  // Stop button visible (isGenerating() === true) AND confirmation card visible simultaneously
+  h.setRootChildren([
+    makeMockElement("button", { attrs: { "data-test-id": "stop-button" }, text: "Stop" }),
+    makeMockElement("model-response", {
+      children: [
+        makeMockElement("div", {
+          children: [
+            makeMockElement("button", { text: "Allow once" }),
+            makeMockElement("button", { text: "Don't allow" }),
+          ],
+        }),
+      ],
+    }),
+  ]);
+  const res = await h.exports.handleSwarmTick("sw_1", "worker1");
+  assert.equal(res.ok, false);
+  assert.equal(res.waitingConfirmation, true, "Confirmation card must be detected even while Stop button is visible");
+}
+
 (async () => {
   await testFifoOrderAndRestore();
   await testDeduplication();
@@ -851,5 +1072,10 @@ async function testPopupTaskPathSupport() {
   await testHasPendingConfirmationCardFalsePositivesAndMisses();
   await testHandleSwarmTickSpaNavigationGuard();
   await testPopupTaskPathSupport();
+  await testHoldPersistsAcrossDrainsAndDefersOtherTabsUntilPauseEnds();
+  await testUserAlreadyOnConfirmingTabNotInterrupted();
+  await testManualTabSwitchReleasesHoldAndClearCooldownAllowsNextCard();
+  await testBusyLoopAndSwarmTabsCheckedForConfirmationWhileSleepingSkipped();
+  await testConfirmationDetectedDuringGeneratingInContent();
   console.log("ALL FOCUS QUEUE TESTS PASSED");
 })();

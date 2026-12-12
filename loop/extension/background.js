@@ -23,6 +23,17 @@ const focusQueue = new FocusQueue({
   },
   activateTab: async (tabId) => {
     await chrome.tabs.update(tabId, { active: true });
+  },
+  isTabHolding: async (tabId, windowId) => {
+    try {
+      const t = await chrome.tabs.get(tabId);
+      if (!t || !t.active || (windowId != null && t.windowId !== windowId)) return false;
+      if (!t.url || !t.url.startsWith("https://gemini.google.com/")) return false;
+      const res = await sendOrInjectTabMessage(tabId, { type: "CHECK_CONFIRMATION" });
+      return Boolean(res && res.waitingConfirmation);
+    } catch {
+      return false;
+    }
   }
 });
 
@@ -407,9 +418,17 @@ async function sendWithFocusFallback(tab, msg) {
         mode: "hold",
         reason: "waiting_confirmation"
       });
-      return { ...res, focusedForConfirmation: Boolean(focusRes?.ok) };
+      return {
+        ...res,
+        focusedForConfirmation: Boolean(focusRes?.ok),
+        deferred: Boolean(focusRes?.deferred)
+      };
     }
     return res;
+  }
+  if (res && !res.missingReceiver && !res.needsFocus && res.waitingConfirmation !== true) {
+    focusQueue.clearHoldCooldown(tab.id);
+    focusQueue.releaseHold(tab.windowId, tab.id);
   }
   if (res && res.needsFocus) {
     const liveTab = await getLiveTabState(tab);
@@ -517,19 +536,25 @@ async function nudgeBoundTabsIfReady() {
       const boundLoopId = String(binding.loopId || "").trim();
       const boundLoop = boundLoopId ? loopById.get(boundLoopId) : null;
       let shouldNudge = false;
+      let checkConfirmOnly = false;
       if (boundLoopId) {
-        // Nudge if loop is ACTIVE (ready) OR if it disappeared (so content.js can auto-unbind/toast)
-        shouldNudge = !boundLoop || boundLoop.status === "ACTIVE";
+        // Nudge if loop is ACTIVE (ready) OR if it disappeared (so content.js can auto-unbind/toast).
+        // When BUSY, check for mid-turn confirmation cards without injecting prompts (SLEEPING stays untouched).
+        if (!boundLoop || boundLoop.status === "ACTIVE") {
+          shouldNudge = true;
+        } else if (boundLoop.status === "BUSY") {
+          checkConfirmOnly = true;
+        }
       } else {
         shouldNudge = hasUnclaimedActive;
       }
-      if (!shouldNudge) continue;
+      if (!shouldNudge && !checkConfirmOnly) continue;
 
       const tab = tabByPath.get(normPath);
       if (!tab || !tab.id) {
         // If user navigated that Gemini tab to another chat (or closed it) while an ACTIVE loop is ready,
         // reopen the bound chat URL as a background tab in the existing Gemini window.
-        if (boundLoop && boundLoop.status === "ACTIVE") {
+        if (shouldNudge && boundLoop && boundLoop.status === "ACTIVE") {
           await reopenChatTabIfMissing(normPath, tabs);
         }
         continue;
@@ -539,6 +564,7 @@ async function nudgeBoundTabsIfReady() {
 
       // Wake Chrome-discarded background tabs (common with 3+ Gemini windows/accounts)
       if (tab.discarded) {
+        if (checkConfirmOnly) continue;
         const prev = lastReloadByTab.get(tabId) || 0;
         if (Date.now() - prev > 60000) {
           lastReloadByTab.set(tabId, Date.now());
@@ -549,7 +575,9 @@ async function nudgeBoundTabsIfReady() {
         continue;
       }
 
-      nudgeTasks.push(sendWithFocusFallback(tab, { type: "TRIGGER_TICK" }));
+      nudgeTasks.push(
+        sendWithFocusFallback(tab, { type: checkConfirmOnly ? "CHECK_CONFIRMATION" : "TRIGGER_TICK" })
+      );
     }
     if (nudgeTasks.length > 0) {
       await Promise.allSettled(nudgeTasks);
@@ -683,8 +711,10 @@ async function pollSwarmIfActive() {
       continue;
     }
 
-    // 2. Mention-driven wakeup ONLY for ACTIVE members (WAITING / BUSY / KILLED get zero nudges)
-    if (m.status === "ACTIVE") {
+    // 2. Mention-driven wakeup for ACTIVE members; read-only confirmation-card check for BUSY members
+    //    (WAITING / KILLED get zero nudges and zero checks)
+    if (m.status === "ACTIVE" || m.status === "BUSY") {
+      const isBusy = m.status === "BUSY";
       let targetPath = m.chat_path ? normalizeChatPath(m.chat_path) : "";
       if (!targetPath) {
         const candidates = Object.entries(swarmBindings)
@@ -705,7 +735,7 @@ async function pollSwarmIfActive() {
       }
       const tab = targetPath ? tabByPath.get(targetPath) : null;
       if (!tab || !tab.id) {
-        if (targetPath) {
+        if (!isBusy && targetPath) {
           await reopenChatTabIfMissing(targetPath, tabs);
         }
         continue;
@@ -713,6 +743,7 @@ async function pollSwarmIfActive() {
       lastReopenByPath.delete(targetPath);
       const tabId = tab.id;
       if (tab.discarded) {
+        if (isBusy) continue;
         const prev = lastReloadByTab.get(tabId) || 0;
         if (Date.now() - prev > 60000) {
           lastReloadByTab.set(tabId, Date.now());
@@ -723,7 +754,14 @@ async function pollSwarmIfActive() {
         continue;
       }
 
-      swarmTasks.push(sendWithFocusFallback(tab, { type: "TRIGGER_SWARM_TICK", swarmId: sw.swarm_id, handle: m.handle }));
+      swarmTasks.push(
+        sendWithFocusFallback(
+          tab,
+          isBusy
+            ? { type: "CHECK_CONFIRMATION" }
+            : { type: "TRIGGER_SWARM_TICK", swarmId: sw.swarm_id, handle: m.handle }
+        )
+      );
     }
   }
   if (swarmTasks.length > 0) {
@@ -767,6 +805,12 @@ chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
   }
 });
 
+chrome.tabs.onActivated?.addListener((activeInfo) => {
+  if (activeInfo && activeInfo.tabId != null) {
+    focusQueue.notifyUserActivatedTab(activeInfo.windowId, activeInfo.tabId);
+  }
+});
+
 chrome.tabs.onRemoved.addListener(async (tabId) => {
   lastReloadByTab.delete(tabId);
   focusQueue.clearTab(tabId);
@@ -797,8 +841,29 @@ chrome.alarms.onAlarm.addListener((alarm) => {
   }
 });
 
-chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
+chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   if (!msg) return false;
+  if (msg.type === "REQUEST_CONFIRMATION_FOCUS") {
+    const senderTab = sender?.tab || null;
+    if (!senderTab?.id) {
+      sendResponse({ ok: false });
+      return false;
+    }
+    getLiveTabState(senderTab).then(async (liveTab) => {
+      if (liveTab?.active) {
+        sendResponse({ ok: true, alreadyActive: true });
+        return;
+      }
+      const focusRes = await focusQueue.enqueue({
+        windowId: liveTab?.windowId ?? senderTab.windowId,
+        tabId: senderTab.id,
+        mode: "hold",
+        reason: "waiting_confirmation"
+      });
+      sendResponse(focusRes || { ok: false });
+    });
+    return true;
+  }
   if (msg.type === "UPDATE_BINDING") {
     const targetPath = normalizeChatPath(msg.chatPath || "");
     if (!targetPath || targetPath === "/") {
