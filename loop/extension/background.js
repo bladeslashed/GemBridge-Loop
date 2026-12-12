@@ -8,6 +8,30 @@ const spawningInFlight = new Set(); // `${swarmId}:${handle}`
 const pendingSpawns = new Map(); // tabId -> spawn payload
 let bindingQueue = Promise.resolve();
 const lastReloadByTab = new Map();
+const lastReopenByPath = new Map();
+const REOPEN_COOLDOWN_MS = 90000;
+
+function isRealChatPath(p) {
+  const norm = normalizeChatPath(p);
+  return /^\/(?:u\/\d+\/)?(?:(?:app|tasks?)\/[A-Za-z0-9_-]{6,}|gem\/[A-Za-z0-9_-]+\/[A-Za-z0-9_-]{6,})$/.test(norm);
+}
+
+async function reopenChatWindowIfMissing(normPath) {
+  if (!isRealChatPath(normPath)) return false;
+  const prev = lastReopenByPath.get(normPath) || 0;
+  if (Date.now() - prev < REOPEN_COOLDOWN_MS) return false;
+  lastReopenByPath.set(normPath, Date.now());
+  try {
+    await chrome.windows.create({
+      url: `https://gemini.google.com${normPath}`,
+      focused: false,
+      type: "normal"
+    });
+    return true;
+  } catch {
+    return false;
+  }
+}
 
 function normalizeChatPath(p) {
   const raw = String(p || "").replace(/\/+$/, "");
@@ -314,20 +338,29 @@ async function nudgeBoundTabsIfReady() {
     }
 
     for (const [chatPath, binding] of enabledEntries) {
-      const tab = tabByPath.get(normalizeChatPath(chatPath));
-      if (!tab || !tab.id) continue;
-      const tabId = tab.id;
-
+      const normPath = normalizeChatPath(chatPath);
       const boundLoopId = String(binding.loopId || "").trim();
+      const boundLoop = boundLoopId ? loopById.get(boundLoopId) : null;
       let shouldNudge = false;
       if (boundLoopId) {
-        const lp = loopById.get(boundLoopId);
         // Nudge if loop is ACTIVE (ready) OR if it disappeared (so content.js can auto-unbind/toast)
-        shouldNudge = !lp || lp.status === "ACTIVE";
+        shouldNudge = !boundLoop || boundLoop.status === "ACTIVE";
       } else {
         shouldNudge = hasUnclaimedActive;
       }
       if (!shouldNudge) continue;
+
+      const tab = tabByPath.get(normPath);
+      if (!tab || !tab.id) {
+        // If user navigated that Gemini tab to another chat (or closed it) while an ACTIVE loop is ready,
+        // reopen the bound chat URL in its own dedicated window without disrupting their current chat.
+        if (boundLoop && boundLoop.status === "ACTIVE") {
+          await reopenChatWindowIfMissing(normPath);
+        }
+        continue;
+      }
+      lastReopenByPath.delete(normPath);
+      const tabId = tab.id;
 
       // Wake Chrome-discarded background tabs (common with 3+ Gemini windows/accounts)
       if (tab.discarded) {
@@ -459,7 +492,13 @@ async function pollSwarmIfActive() {
         if (found) targetPath = normalizeChatPath(found[0]);
       }
       const tab = targetPath ? tabByPath.get(targetPath) : null;
-      if (!tab || !tab.id) continue;
+      if (!tab || !tab.id) {
+        if (targetPath) {
+          await reopenChatWindowIfMissing(targetPath);
+        }
+        continue;
+      }
+      lastReopenByPath.delete(targetPath);
       const tabId = tab.id;
       if (tab.discarded) {
         const prev = lastReloadByTab.get(tabId) || 0;
