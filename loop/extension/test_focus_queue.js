@@ -584,7 +584,7 @@ function matchesSimpleSelector(el, parts) {
   return false;
 }
 
-function loadContentHarness({ pathname = "/app/chat_aaa111", rootChildren = [], bridgeResponder = null } = {}) {
+function loadContentHarness({ pathname = "/app/chat_aaa111", rootChildren = [], bridgeResponder = null, storageInit = {}, hidden = false } = {}) {
   const rootEl = makeMockElement("body", { children: rootChildren });
   const HTMLElementCtor = function HTMLElement() {};
   const setProto = (node) => {
@@ -600,8 +600,10 @@ function loadContentHarness({ pathname = "/app/chat_aaa111", rootChildren = [], 
   const sentMessages = [];
 
   const documentObj = {
-    hidden: false,
+    hidden,
     body: rootEl,
+    execCommand: () => false,
+    createRange: () => ({ selectNodeContents() {} }),
     querySelectorAll: (sel) => rootEl.querySelectorAll(sel),
     querySelector: (sel) => rootEl.querySelectorAll(sel)[0] || null,
     getElementById: () => null,
@@ -637,8 +639,15 @@ function loadContentHarness({ pathname = "/app/chat_aaa111", rootChildren = [], 
     },
     storage: {
       local: {
-        get: async () => ({}),
-        set: async () => {},
+        get: async (keys) => {
+          const out = {};
+          const list = Array.isArray(keys) ? keys : [keys];
+          for (const k of list) out[k] = storageInit[k];
+          return out;
+        },
+        set: async (obj) => {
+          Object.assign(storageInit, obj);
+        },
       },
       onChanged: { addListener: () => {} },
     },
@@ -674,13 +683,14 @@ function loadContentHarness({ pathname = "/app/chat_aaa111", rootChildren = [], 
   const src = fs.readFileSync(path.join(__dirname, "content.js"), "utf8");
   const instrumented = src.replace(
     /loadConfig\(\)\.then\([\s\S]*?\);\s*\}\)\(\);/,
-    "window.__testExports = { hasPendingConfirmationCard, handleSwarmTick, normalizeChatPath, isRealChatPath }; })();"
+    "window.__testExports = { hasPendingConfirmationCard, handleSwarmTick, tick, injectAndSend, loadConfig, normalizeChatPath, isRealChatPath }; })();"
   );
   vm.runInNewContext(instrumented, sandbox, { filename: "content.js" });
 
   return {
     exports: windowObj.__testExports,
     locationObj,
+    documentObj,
     sentMessages,
     setRootChildren: (kids) => {
       rootEl.childNodes = [];
@@ -1059,6 +1069,130 @@ async function testConfirmationDetectedDuringGeneratingInContent() {
   assert.equal(res.waitingConfirmation, true, "Confirmation card must be detected even while Stop button is visible");
 }
 
+async function testHiddenLoopTickRequestsFocusWithoutFalseSendOrBackoff() {
+  // Hidden loop tab with unpainted composer (no composer in DOM) must still check /next and request focus
+  const h = loadContentHarness({
+    pathname: "/app/loop_due_01",
+    hidden: true,
+    storageInit: {
+      bindings: {
+        "/app/loop_due_01": { loopId: "lp_due00001", enabled: true, createdAt: Date.now() },
+      },
+    },
+    bridgeResponder: (payload) => {
+      if (payload.type === "BRIDGE_REQUEST" && payload.path === "/next") {
+        return {
+          ok: true,
+          data: {
+            status: "ACTIVE",
+            should_send: true,
+            loop_id: "lp_due00001",
+            iteration: 3,
+            prompt: "Continue lp_due00001",
+          },
+        };
+      }
+      return { ok: true };
+    },
+  });
+  await h.exports.loadConfig();
+
+  // 1. Alarm-driven tick while hidden returns needsFocus: true immediately (even without composer painted)
+  const r1 = await h.exports.tick(false, true);
+  assert.equal(r1.ok, false);
+  assert.equal(r1.needsFocus, true, "Hidden due loop must request focus");
+  assert.ok(!h.sentMessages.some((m) => m.type === "REQUEST_SEND_FOCUS"), "fromAlarm returns needsFocus directly");
+
+  // 2. Repeated hidden tick must NOT trigger stalled-iteration backoff or local cooldown before focus
+  const r2 = await h.exports.tick(false, true);
+  assert.equal(r2.ok, false);
+  assert.equal(r2.needsFocus, true, "Repeated hidden tick must still request focus without backoff");
+
+  // 3. Local poll (fromAlarm=false) while hidden must proactively send REQUEST_SEND_FOCUS to background
+  // Advance past SETTLE_MS by calling with fromAlarm=false after idleSince was set (simulate aged idleSince via second call)
+  const hLocal = loadContentHarness({
+    pathname: "/app/loop_due_02",
+    hidden: true,
+    storageInit: {
+      bindings: {
+        "/app/loop_due_02": { loopId: "lp_due00002", enabled: true, createdAt: Date.now() },
+      },
+    },
+    bridgeResponder: (payload) => {
+      if (payload.type === "BRIDGE_REQUEST" && payload.path === "/next") {
+        return {
+          ok: true,
+          data: { status: "ACTIVE", should_send: true, loop_id: "lp_due00002", iteration: 1, prompt: "Go" },
+        };
+      }
+      return { ok: true };
+    },
+  });
+  await hLocal.exports.loadConfig();
+  // First tick sets idleSince via alarm, then force-test local poll path by overriding Date.now
+  await hLocal.exports.tick(false, true);
+  const origNow = Date.now;
+  Date.now = () => origNow() + 5000;
+  try {
+    const rLocal = await hLocal.exports.tick(false, false);
+    assert.equal(rLocal.ok, false);
+    assert.equal(rLocal.needsFocus, true);
+    assert.ok(
+      hLocal.sentMessages.some((m) => m.type === "REQUEST_SEND_FOCUS"),
+      "Local hidden poll must notify background with REQUEST_SEND_FOCUS"
+    );
+  } finally {
+    Date.now = origNow;
+  }
+}
+
+async function testBackgroundRequestSendFocusSwitchesAndRestoresTab() {
+  let tickCalls = 0;
+  const { activatedTabs, getOnMessage } = loadBackgroundHarness({
+    tabs: [
+      { id: 10, windowId: 1, url: "https://gemini.google.com/app/userchat01", active: true },
+      { id: 25, windowId: 1, url: "https://gemini.google.com/app/loopchat01", active: false },
+    ],
+    sendMessageHandler: (tabId, msg) => {
+      if (tabId === 25 && msg.type === "TRIGGER_TICK") {
+        tickCalls += 1;
+        return { ok: true, reason: "Sent continuation" };
+      }
+      return { ok: true, waitingConfirmation: false };
+    },
+  });
+
+  const onMsg = getOnMessage();
+  const resp = await new Promise((resolve) => {
+    const isAsync = onMsg(
+      { type: "REQUEST_SEND_FOCUS" },
+      { tab: { id: 25, windowId: 1, active: false } },
+      (r) => resolve(r)
+    );
+    assert.equal(isAsync, true);
+  });
+  assert.equal(resp.ok, true);
+  assert.equal(tickCalls, 1);
+  assert.deepEqual(activatedTabs, [25, 10], "Must focus loop tab, trigger send, and restore user tab");
+}
+
+async function testInjectAndSendDoesNotFalsePositiveWhenTextWipedWithoutSendButton() {
+  const composer = makeMockElement("textarea", { attrs: { "aria-label": "Enter a prompt" } });
+  composer.value = "";
+  composer.focus = () => {};
+  // Simulate Angular/Quill wiping composer text when Send button never appeared
+  composer.dispatchEvent = () => {
+    composer.value = "";
+  };
+  const h = loadContentHarness({
+    pathname: "/app/loop_wiped1",
+    hidden: false,
+    rootChildren: [composer],
+  });
+  const ok = await h.exports.injectAndSend("Continue loop");
+  assert.equal(ok, false, "Must not falsely report sent when Send button never appeared and no user-query was added");
+}
+
 (async () => {
   await testFifoOrderAndRestore();
   await testDeduplication();
@@ -1077,5 +1211,8 @@ async function testConfirmationDetectedDuringGeneratingInContent() {
   await testManualTabSwitchReleasesHoldAndClearCooldownAllowsNextCard();
   await testBusyLoopAndSwarmTabsCheckedForConfirmationWhileSleepingSkipped();
   await testConfirmationDetectedDuringGeneratingInContent();
+  await testHiddenLoopTickRequestsFocusWithoutFalseSendOrBackoff();
+  await testBackgroundRequestSendFocusSwitchesAndRestoresTab();
+  await testInjectAndSendDoesNotFalsePositiveWhenTextWipedWithoutSendButton();
   console.log("ALL FOCUS QUEUE TESTS PASSED");
 })();

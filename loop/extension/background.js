@@ -843,6 +843,29 @@ chrome.alarms.onAlarm.addListener((alarm) => {
 
 chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   if (!msg) return false;
+  if (msg.type === "REQUEST_SEND_FOCUS") {
+    const senderTab = sender?.tab || null;
+    if (!senderTab?.id) {
+      sendResponse({ ok: false });
+      return false;
+    }
+    getLiveTabState(senderTab).then(async (liveTab) => {
+      if (liveTab?.active) {
+        const res = await sendOrInjectTabMessage(senderTab.id, { type: "TRIGGER_TICK" });
+        sendResponse(res || { ok: false });
+        return;
+      }
+      const focusRes = await focusQueue.enqueue({
+        windowId: liveTab?.windowId ?? senderTab.windowId,
+        tabId: senderTab.id,
+        mode: "auto",
+        reason: "loop_send",
+        run: () => sendOrInjectTabMessage(senderTab.id, { type: "TRIGGER_TICK" })
+      });
+      sendResponse(focusRes || { ok: false });
+    });
+    return true;
+  }
   if (msg.type === "REQUEST_CONFIRMATION_FOCUS") {
     const senderTab = sender?.tab || null;
     if (!senderTab?.id) {

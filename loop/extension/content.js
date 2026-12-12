@@ -340,6 +340,7 @@
       btn = findSendButton();
       if (btn) break;
     }
+    const prevQueryCount = document.querySelectorAll("user-query").length;
     if (btn) {
       btn.click();
     } else {
@@ -347,14 +348,18 @@
         new KeyboardEvent("keydown", { key: "Enter", code: "Enter", keyCode: 13, bubbles: true })
       );
     }
-    // Verify the message actually submitted instead of being suppressed in a background tab
+    // Verify the message actually submitted instead of being suppressed or wiped in a background tab
     for (let i = 0; i < 4; i++) {
       await new Promise((r) => setTimeout(r, 150));
       const cur = findComposer();
       const remaining = cur
         ? (cur.tagName === "TEXTAREA" ? cur.value || "" : cur.innerText || cur.textContent || "").trim()
         : "";
-      if (!remaining || isGenerating()) return true;
+      const submitted =
+        isGenerating() ||
+        document.querySelectorAll("user-query").length > prevQueryCount ||
+        (!remaining && Boolean(btn));
+      if (submitted) return true;
     }
     if (document.hidden) {
       const cur = findComposer();
@@ -365,7 +370,7 @@
       }
       return false;
     }
-    return true;
+    return Boolean(btn);
   }
 
   function sendRuntimeMessageOnce(payload) {
@@ -786,8 +791,8 @@
       if (!force && !fromAlarm && now - idleSince < SETTLE_MS) return { ok: false, reason: "Settling" };
       if (!force && now - lastSendAt < MIN_SEND_COOLDOWN_MS) return { ok: false, reason: "Cooldown" };
       const composer = findComposer();
-      if (!composer) return { ok: false, reason: "Composer not found on page" };
-      if (!force && composerHasDraft(composer)) return { ok: false, reason: "Draft text in composer" };
+      if (!composer && !document.hidden) return { ok: false, reason: "Composer not found on page" };
+      if (!force && composer && composerHasDraft(composer)) return { ok: false, reason: "Draft text in composer" };
 
       const cleanOverride = String(overrideLoopId || "").trim();
       const targetLoopId = cleanOverride || (await resolveLoopIdForThisChat(force, tickPath));
@@ -850,6 +855,17 @@
 
         const promptText = resp.data?.prompt || "";
         if (resp.data && resp.data.should_send && promptText) {
+          // Focus hidden tabs BEFORE incrementing backoff or touching the composer:
+          // Chrome/Opera GX background tabs throttle timers & break Quill insertText.
+          if (!force && document.hidden) {
+            if (!fromAlarm) {
+              sendRuntimeMessageOnce({ type: "REQUEST_SEND_FOCUS" }).catch(() => {});
+            }
+            return { ok: false, needsFocus: true, reason: "Background tab needs focus to send" };
+          }
+          if (!findComposer()) {
+            return { ok: false, reason: "Composer not found on page" };
+          }
           const respLoopId = String(resp.data.loop_id || targetLoopId || "");
           const respIter = Number(resp.data.iteration ?? -1);
 
@@ -1153,7 +1169,8 @@
     }
     if (Date.now() - lastSendAt < MIN_SEND_COOLDOWN_MS) return { ok: false, reason: "Cooldown" };
     const composer = findComposer();
-    if (!composer || composerHasDraft(composer)) return { ok: false, reason: "Composer unavailable or has draft" };
+    if (!composer && !document.hidden) return { ok: false, reason: "Composer unavailable" };
+    if (composer && composerHasDraft(composer)) return { ok: false, reason: "Composer unavailable or has draft" };
 
     sending = true;
     try {
@@ -1168,6 +1185,12 @@
       if (resp.data?.should_send && resp.data?.prompt) {
         if (normalizeChatPath(window.location.pathname) !== tickPath) {
           return { ok: false, reason: "Navigated away before send" };
+        }
+        if (document.hidden) {
+          return { ok: false, needsFocus: true, reason: "Background tab needs focus to send" };
+        }
+        if (!findComposer()) {
+          return { ok: false, reason: "Composer unavailable" };
         }
         const ok = await injectAndSend(resp.data.prompt);
         if (ok) {
