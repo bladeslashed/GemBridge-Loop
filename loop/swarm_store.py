@@ -1173,8 +1173,8 @@ class SwarmStore:
                         "goal": r["goal"],
                         "status": r["status"],
                         "member_count": int(cnt),
-                        "created_at": r["created_at"],
-                        "updated_at": r["updated_at"],
+                        "created_at": _to_local_iso(r["created_at"]),
+                        "updated_at": _to_local_iso(r["updated_at"]),
                     }
                 )
         return {"ok": True, "count": len(out), "swarms": out}

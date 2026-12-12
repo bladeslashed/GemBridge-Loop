@@ -252,7 +252,7 @@ class LoopStore:
                 "next_step": r["next_step"],
                 "verify_exit_code": r["verify_exit_code"],
                 "verify_output": r["verify_output"],
-                "created_at": r["created_at"],
+                "created_at": _to_local_iso(r["created_at"]),
             }
             for r in reversed(rows)
         ]
