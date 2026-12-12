@@ -188,40 +188,13 @@ async function refresh() {
   const bindingsList = document.getElementById("bindingsList");
   const stopAllBtn = document.getElementById("stopAllBtn");
 
-  const [loopsResp, swarmResp, bindings, promptCfg, tab, allGeminiTabs] = await Promise.all([
+  const [loopsResp, bindings, promptCfg, tab, allGeminiTabs] = await Promise.all([
     bridgeRequest("/loops", "GET"),
-    bridgeRequest("/swarm/state", "GET"),
     getBindings(),
-    chrome.storage.local.get(["continuePrompt", "swarmAccountSlots"]),
+    chrome.storage.local.get(["continuePrompt"]),
     getActiveTab(),
     chrome.tabs.query({ url: "https://gemini.google.com/*" })
   ]);
-
-  // Render Agent Swarm summary card
-  const swarmStatusBadge = document.getElementById("swarmStatusBadge");
-  const swarmInfo = document.getElementById("swarmInfo");
-  const stopSwarmBtn = document.getElementById("stopSwarmBtn");
-  const slotsInput = document.getElementById("swarmSlots");
-  if (slotsInput && document.activeElement !== slotsInput) {
-    const savedSlots = Array.isArray(promptCfg.swarmAccountSlots) ? promptCfg.swarmAccountSlots : ["u/0"];
-    slotsInput.value = savedSlots.join(", ");
-  }
-  const activeSwarm = swarmResp.ok && swarmResp.data?.swarm ? swarmResp.data.swarm : null;
-  if (activeSwarm && activeSwarm.status === "ACTIVE") {
-    const members = Array.isArray(swarmResp.data.members) ? swarmResp.data.members : [];
-    const activeCnt = members.filter((m) => m.status === "ACTIVE" || m.status === "BUSY").length;
-    const waitCnt = members.filter((m) => m.status === "WAITING").length;
-    const spawnCnt = members.filter((m) => m.status === "SPAWNING").length;
-    if (swarmStatusBadge) swarmStatusBadge.textContent = "ACTIVE";
-    if (swarmInfo) {
-      swarmInfo.innerHTML = `<div><b>${escapeHtml(activeSwarm.title)}</b></div><div class="muted">${activeCnt} active · ${waitCnt} waiting${spawnCnt ? ` · ${spawnCnt} spawning` : ""}</div>`;
-    }
-    if (stopSwarmBtn) stopSwarmBtn.style.display = "inline-block";
-  } else {
-    if (swarmStatusBadge) swarmStatusBadge.textContent = "IDLE";
-    if (swarmInfo) swarmInfo.textContent = "No active swarm.";
-    if (stopSwarmBtn) stopSwarmBtn.style.display = "none";
-  }
 
   currentTab = tab;
   const onGemini = Boolean(tab && tab.url && tab.url.startsWith("https://gemini.google.com/"));
@@ -616,31 +589,6 @@ document.getElementById("stopAllBtn").addEventListener("click", async () => {
   await clearBindings({ all: true });
   setActionMsg("Stopped all loops.");
   await refresh();
-});
-
-document.getElementById("openSwarmBtn")?.addEventListener("click", () => {
-  chrome.tabs.create({ url: "http://127.0.0.1:8799/swarm" });
-});
-
-document.getElementById("stopSwarmBtn")?.addEventListener("click", async () => {
-  await bridgeRequest("/swarm/stop", "POST", {
-    status: "STOPPED",
-    reason: "Stopped from Chrome extension popup"
-  });
-  await chrome.storage.local.set({ swarmBindings: {} });
-  setActionMsg("Swarm stopped.");
-  await refresh();
-});
-
-document.getElementById("saveSlotsBtn")?.addEventListener("click", async () => {
-  const raw = String(document.getElementById("swarmSlots")?.value || "");
-  const slots = raw
-    .split(",")
-    .map((s) => s.trim().replace(/^\/+|\/+$/g, ""))
-    .filter(Boolean);
-  const finalSlots = slots.length ? slots : ["u/0"];
-  await chrome.storage.local.set({ swarmAccountSlots: finalSlots });
-  setActionMsg(`Saved slots: ${finalSlots.join(", ")}`);
 });
 
 refresh();

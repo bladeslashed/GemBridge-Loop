@@ -20,10 +20,9 @@ import sys
 from typing import Any
 
 from loop_store import LoopStore
-from swarm_store import SwarmStore
 
 SERVER_NAME = "gembridge-loop"
-SERVER_VERSION = "0.5.0"
+SERVER_VERSION = "0.5.8"
 DEFAULT_PROTOCOL_VERSION = "2025-03-26"
 
 TOOLS: list[dict[str, Any]] = [
@@ -248,172 +247,6 @@ TOOLS: list[dict[str, Any]] = [
             "openWorldHint": False,
         },
     },
-    {
-        "name": "swarm_create",
-        "description": (
-            "Create a new multi-agent swarm (Antigravity /swarm style) with a coordinator, named workers "
-            "(@backend, @tests, @verifier, etc.), a shared append-only board, and optional isolated git worktrees."
-        ),
-        "inputSchema": {
-            "type": "object",
-            "required": ["goal", "workers"],
-            "properties": {
-                "title": {"type": "string", "description": "Short display title for the swarm."},
-                "goal": {"type": "string", "description": "Overall swarm objective and verification criteria."},
-                "repo_root": {"type": "string", "description": "Repository root path (used for optional git worktrees)."},
-                "base_branch": {"type": "string", "description": "Optional base git branch for worker worktrees."},
-                "use_worktrees": {"type": "boolean", "default": False, "description": "Create an isolated git worktree per worker."},
-                "include_monitor": {
-                    "type": "boolean",
-                    "default": False,
-                    "description": "Spawn a dedicated @monitor stall-watcher agent (Antigravity swarm_monitor style) alongside the zero-token bridge watchdog.",
-                },
-                "account_slots": {
-                    "type": "array",
-                    "items": {"type": "string"},
-                    "description": "Account URL prefixes for round-robin tab spawning, e.g. ['u/0', 'u/1'].",
-                },
-                "workers": {
-                    "type": "array",
-                    "items": {
-                        "type": "object",
-                        "required": ["handle", "brief"],
-                        "properties": {
-                            "handle": {"type": "string", "description": "Short worker name without spaces, e.g. 'backend' or 'verifier'."},
-                            "role": {"type": "string", "enum": ["worker", "verifier", "monitor"], "default": "worker"},
-                            "brief": {"type": "string", "description": "Public task brief posted to the board."},
-                            "owned_paths": {"type": "array", "items": {"type": "string"}},
-                            "forbidden_paths": {"type": "array", "items": {"type": "string"}},
-                            "verify_cmd": {"type": "string"},
-                            "use_worktree": {"type": "boolean"},
-                            "account_slot": {"type": "string"},
-                            "open_in_new_window": {"type": "boolean", "default": False},
-                        },
-                    },
-                },
-            },
-        },
-    },
-    {
-        "name": "swarm_delegate",
-        "description": (
-            "Dynamically delegate a subagent by opening a new Gemini chat tab (or window) via the Chrome extension. "
-            "Attaches to the active swarm or auto-creates a delegation swarm if none exists, delivers the brief, "
-            "and instructs the subagent to @mention parent_handle when done."
-        ),
-        "inputSchema": {
-            "type": "object",
-            "required": ["brief"],
-            "properties": {
-                "brief": {"type": "string", "description": "Self-contained task prompt/brief for the new subagent chat."},
-                "handle": {"type": "string", "description": "Optional short handle (e.g. 'researcher', 'tests'); auto-generated if omitted."},
-                "parent_handle": {"type": "string", "default": "coordinator", "description": "Handle of the delegating agent (woken when subagent reports back)."},
-                "swarm_id": {"type": "string", "description": "Optional swarm ID (defaults to active swarm, or auto-creates one)."},
-                "role": {"type": "string", "enum": ["worker", "verifier", "monitor"], "default": "worker"},
-                "owned_paths": {"type": "array", "items": {"type": "string"}},
-                "forbidden_paths": {"type": "array", "items": {"type": "string"}},
-                "verify_cmd": {"type": "string"},
-                "use_worktree": {"type": "boolean", "default": False},
-                "repo_root": {"type": "string"},
-                "base_branch": {"type": "string"},
-                "account_slot": {"type": "string", "description": "Optional Google account slot (e.g. 'u/0', 'u/1', 'u/2', 'u/3'); auto round-robin if omitted."},
-                "open_in_new_window": {"type": "boolean", "default": False, "description": "Open the subagent in a separate browser window (default false: spawns a tab in the same window using the serialized Focus Queue)."},
-                "park_parent": {"type": "boolean", "default": False, "description": "Park parent_handle in WAITING state immediately until the subagent @mentions it."},
-            },
-        },
-    },
-    {
-        "name": "swarm_read",
-        "description": "Read unread posts from the shared swarm board as a specific @handle, claiming a lease.",
-        "inputSchema": {
-            "type": "object",
-            "required": ["handle"],
-            "properties": {
-                "swarm_id": {"type": "string", "description": "Swarm ID (defaults to latest ACTIVE swarm)."},
-                "handle": {"type": "string", "description": "Your member handle, e.g. 'coordinator', 'backend', or 'verifier'."},
-                "claim_lease_sec": {"type": "integer", "default": 600, "minimum": 0, "maximum": 3600},
-                "limit": {"type": "integer", "default": 30, "minimum": 1, "maximum": 100},
-            },
-        },
-    },
-    {
-        "name": "swarm_post",
-        "description": (
-            "Post a message to the shared swarm board with @mentions (e.g. '@verifier', '@coordinator', '@workers', '@all'). "
-            "Automatically wakes mentioned WAITING members. Set park=true to park yourself at zero token cost after posting."
-        ),
-        "inputSchema": {
-            "type": "object",
-            "required": ["handle", "body"],
-            "properties": {
-                "swarm_id": {"type": "string"},
-                "handle": {"type": "string", "description": "Author handle."},
-                "body": {"type": "string", "description": "Message body (include @handle mentions to wake peers)."},
-                "kind": {"type": "string", "enum": ["brief", "update", "question", "review", "verdict"], "default": "update"},
-                "park": {"type": "boolean", "default": False, "description": "If true, park author as WAITING after posting."},
-            },
-        },
-    },
-    {
-        "name": "swarm_park",
-        "description": "Park a swarm member in WAITING state (zero tokens / zero nudges) until another member @mentions it.",
-        "inputSchema": {
-            "type": "object",
-            "required": ["handle"],
-            "properties": {
-                "swarm_id": {"type": "string"},
-                "handle": {"type": "string"},
-                "note": {"type": "string", "description": "Optional short note posted before parking."},
-            },
-        },
-    },
-    {
-        "name": "swarm_kill",
-        "description": "Permanently shut down a swarm worker (cannot be restarted).",
-        "inputSchema": {
-            "type": "object",
-            "required": ["handle"],
-            "properties": {
-                "swarm_id": {"type": "string"},
-                "handle": {"type": "string"},
-                "reason": {"type": "string", "default": "Killed by coordinator"},
-            },
-        },
-    },
-    {
-        "name": "swarm_status",
-        "description": "Inspect the full swarm state: roster, board posts, and mention graph.",
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "swarm_id": {"type": "string"},
-                "post_limit": {"type": "integer", "default": 50, "minimum": 1, "maximum": 200},
-            },
-        },
-    },
-    {
-        "name": "swarm_stop",
-        "description": "Close an active swarm (mark DONE or STOPPED) and shut down all remaining workers.",
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "swarm_id": {"type": "string"},
-                "status": {"type": "string", "enum": ["DONE", "STOPPED"], "default": "DONE"},
-                "reason": {"type": "string", "default": "Completed by coordinator"},
-            },
-        },
-    },
-    {
-        "name": "swarm_list",
-        "description": "List recent swarms stored in SQLite.",
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "status": {"type": "string", "enum": ["ACTIVE", "DONE", "STOPPED"]},
-                "limit": {"type": "integer", "default": 20, "minimum": 1, "maximum": 100},
-            },
-        },
-    },
 ]
 
 
@@ -453,7 +286,7 @@ def _bool_arg(args: dict[str, Any], key: str, default: bool) -> bool:
     return bool(val)
 
 
-def _handle_tool_call(store: LoopStore, swarm_store: SwarmStore, name: str, args: dict[str, Any]) -> dict[str, Any]:
+def _handle_tool_call(store: LoopStore, name: str, args: dict[str, Any]) -> dict[str, Any]:
     try:
         if name == "start":
             data = store.start_loop(
@@ -499,77 +332,6 @@ def _handle_tool_call(store: LoopStore, swarm_store: SwarmStore, name: str, args
                 status=args.get("status"),
                 limit=_int_arg(args, "limit", 20),
             )
-        elif name == "swarm_create":
-            data = swarm_store.create_swarm(
-                title=args.get("title") or "",
-                goal=args.get("goal") or "",
-                workers=args.get("workers") or [],
-                repo_root=args.get("repo_root") or "",
-                base_branch=args.get("base_branch") or "",
-                account_slots=args.get("account_slots"),
-                use_worktrees=_bool_arg(args, "use_worktrees", False),
-                include_monitor=_bool_arg(args, "include_monitor", False),
-            )
-        elif name == "swarm_delegate":
-            data = swarm_store.delegate_subagent(
-                brief=args.get("brief") or "",
-                swarm_id=args.get("swarm_id"),
-                handle=args.get("handle") or "",
-                parent_handle=args.get("parent_handle") or "coordinator",
-                role=args.get("role") or "worker",
-                owned_paths=args.get("owned_paths"),
-                forbidden_paths=args.get("forbidden_paths"),
-                verify_cmd=args.get("verify_cmd") or "",
-                use_worktree=_bool_arg(args, "use_worktree", False),
-                repo_root=args.get("repo_root") or "",
-                base_branch=args.get("base_branch") or "",
-                account_slot=args.get("account_slot") or "",
-                open_in_new_window=_bool_arg(args, "open_in_new_window", False),
-                park_parent=_bool_arg(args, "park_parent", False),
-            )
-        elif name == "swarm_read":
-            data = swarm_store.read_board(
-                swarm_id=args.get("swarm_id"),
-                handle=args.get("handle") or "",
-                claim_lease_sec=_int_arg(args, "claim_lease_sec", 600),
-                limit=_int_arg(args, "limit", 30),
-            )
-        elif name == "swarm_post":
-            data = swarm_store.post_message(
-                swarm_id=args.get("swarm_id"),
-                author_handle=args.get("handle") or "",
-                body=args.get("body") or "",
-                kind=args.get("kind") or "update",
-                park=_bool_arg(args, "park", False),
-            )
-        elif name == "swarm_park":
-            data = swarm_store.park_member(
-                swarm_id=args.get("swarm_id"),
-                handle=args.get("handle") or "",
-                note=args.get("note") or "",
-            )
-        elif name == "swarm_kill":
-            data = swarm_store.kill_member(
-                swarm_id=args.get("swarm_id"),
-                handle=args.get("handle") or "",
-                reason=args.get("reason") or "Killed by coordinator",
-            )
-        elif name == "swarm_status":
-            data = swarm_store.get_swarm_state(
-                swarm_id=args.get("swarm_id"),
-                post_limit=_int_arg(args, "post_limit", 50),
-            )
-        elif name == "swarm_stop":
-            data = swarm_store.stop_swarm(
-                swarm_id=args.get("swarm_id"),
-                status=args.get("status") or "DONE",
-                reason=args.get("reason") or "Completed by coordinator",
-            )
-        elif name == "swarm_list":
-            data = swarm_store.list_swarms(
-                status=args.get("status"),
-                limit=_int_arg(args, "limit", 20),
-            )
         else:
             return {
                 "content": [{"type": "text", "text": json.dumps({"ok": False, "error": f"Unknown tool: {name}"})}],
@@ -589,7 +351,6 @@ def _handle_tool_call(store: LoopStore, swarm_store: SwarmStore, name: str, args
 
 def main() -> None:
     store = LoopStore()
-    swarm_store = SwarmStore(store.db_path)
     for raw_line in sys.stdin:
         line = raw_line.strip()
         if not line:
@@ -647,7 +408,7 @@ def main() -> None:
             if not isinstance(tool_args, dict):
                 _write_message(_error_response(req_id, -32602, "arguments must be an object"))
                 continue
-            result = _handle_tool_call(store, swarm_store, tool_name, tool_args)
+            result = _handle_tool_call(store, tool_name, tool_args)
             _write_message({"jsonrpc": "2.0", "id": req_id, "result": result})
         elif req_id is not None:
             _write_message(_error_response(req_id, -32601, f"Method not found: {method}"))

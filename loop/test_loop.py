@@ -283,11 +283,9 @@ def test_bridge_multi_loop_endpoints() -> None:
 def test_atomic_lease_and_null_mcp_args() -> None:
     import concurrent.futures
     from server import _handle_tool_call
-    from swarm_store import SwarmStore
 
     with tempfile.TemporaryDirectory() as tmp:
         store = LoopStore(Path(tmp) / "race.db")
-        swarm_store = SwarmStore(store.db_path)
         lid = store.start_loop(mode="open", title="Concurrent Lease", cwd=tmp)["loop_id"]
 
         # 6 concurrent callers trying to claim a 600s lease: strictly 1 must win, 5 must see BUSY
@@ -299,14 +297,13 @@ def test_atomic_lease_and_null_mcp_args() -> None:
         # Explicit JSON null values in MCP tool args must not raise TypeError
         res_cp = _handle_tool_call(
             store,
-            swarm_store,
             "checkpoint",
             {"loop_id": lid, "summary": "null-safe", "sleep_minutes": None, "run_verify": None},
         )
         assert res_cp["isError"] is False
-        res_st = _handle_tool_call(store, swarm_store, "status", {"loop_id": lid, "claim_lease_sec": None})
+        res_st = _handle_tool_call(store, "status", {"loop_id": lid, "claim_lease_sec": None})
         assert res_st["isError"] is False
-        res_ls = _handle_tool_call(store, swarm_store, "list", {"limit": None})
+        res_ls = _handle_tool_call(store, "list", {"limit": None})
         assert res_ls["isError"] is False
 
 
@@ -340,15 +337,12 @@ def test_run_verify_false_blocks_stale_done() -> None:
 def test_string_coercion_and_concurrent_verify() -> None:
     import concurrent.futures
     from server import _handle_tool_call
-    from swarm_store import SwarmStore
 
     with tempfile.TemporaryDirectory() as tmp:
         store = LoopStore(Path(tmp) / "coerce.db")
-        swarm_store = SwarmStore(store.db_path)
         # Single-string criteria + empty max_iterations must not split into chars or crash
         r1 = _handle_tool_call(
             store,
-            swarm_store,
             "start",
             {"mode": "goal", "goal": "Single string criteria", "criteria": "finish task", "max_iterations": "", "cwd": tmp},
         )
@@ -359,7 +353,7 @@ def test_string_coercion_and_concurrent_verify() -> None:
 
         # String "false" for stop_all must NOT stop all loops
         lid2 = store.start_loop(mode="open", title="Keep Alive", cwd=tmp)["loop_id"]
-        r_stop = _handle_tool_call(store, swarm_store, "stop", {"loop_id": lid1, "stop_all": "false", "reason": "just one"})
+        r_stop = _handle_tool_call(store, "stop", {"loop_id": lid1, "stop_all": "false", "reason": "just one"})
         assert r_stop["isError"] is False
         assert store.get_status(loop_id=lid2, claim_lease_sec=0)["status"] == "ACTIVE"
 
@@ -386,12 +380,10 @@ def test_per_loop_continue_prompt_and_precedence() -> None:
     import urllib.request
     from bridge_server import BridgeHandler
     from server import _handle_tool_call
-    from swarm_store import SwarmStore
 
     with tempfile.TemporaryDirectory() as tmp:
         db = Path(tmp) / "prompts.db"
         store = LoopStore(db)
-        swarm_store = SwarmStore(db)
         l_custom = store.start_loop(
             mode="open",
             title="Custom Prompt Loop",
@@ -404,7 +396,7 @@ def test_per_loop_continue_prompt_and_precedence() -> None:
         assert store.get_status(loop_id=l_default, claim_lease_sec=0)["continue_prompt"] == ""
 
         # Checkpoint omitting continue_prompt preserves existing override; empty string clears it
-        cp_keep = _handle_tool_call(store, swarm_store, "checkpoint", {"loop_id": l_custom, "summary": "keep"})
+        cp_keep = _handle_tool_call(store, "checkpoint", {"loop_id": l_custom, "summary": "keep"})
         assert cp_keep["isError"] is False
         assert json.loads(cp_keep["content"][0]["text"])["continue_prompt"] == "Run physics audit for {loop_id}"
 
@@ -469,7 +461,7 @@ def test_per_loop_continue_prompt_and_precedence() -> None:
             srv.server_close()
 
         # Checkpoint with empty continue_prompt clears override via MCP
-        cp_clr = _handle_tool_call(store, swarm_store, "checkpoint", {"loop_id": l_custom, "summary": "reset", "continue_prompt": ""})
+        cp_clr = _handle_tool_call(store, "checkpoint", {"loop_id": l_custom, "summary": "reset", "continue_prompt": ""})
         assert cp_clr["isError"] is False
         assert json.loads(cp_clr["content"][0]["text"])["continue_prompt"] == ""
 
@@ -507,19 +499,16 @@ def test_bridge_malformed_json_and_error_handling() -> None:
     import urllib.error
     import urllib.request
     from bridge_server import BridgeHandler
-    from swarm_store import SwarmStore
 
     with tempfile.TemporaryDirectory() as tmp:
         db = Path(tmp) / "bridge_err.db"
         store = LoopStore(db)
-        swarm_store = SwarmStore(db)
         lid = store.start_loop(mode="open", title="Must Survive Bad Stop", cwd=tmp)["loop_id"]
 
         class TestHandler(BridgeHandler):
             pass
 
         TestHandler.store = store
-        TestHandler.swarm_store = swarm_store
         srv = ThreadingHTTPServer(("127.0.0.1", 0), TestHandler)
         port = srv.server_address[1]
         t = threading.Thread(target=srv.serve_forever, daemon=True)

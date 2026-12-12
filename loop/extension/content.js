@@ -9,15 +9,12 @@
   const AUTO_ATTACH_WINDOW_MS = 30000;
   const SKILL_MENTION_RE = /@gembridge-loop\b/i;
   const SKILL_CHIP_RE = /^@?gembridge-loop$/i;
-  const SWARM_MENTION_RE = /@gembridge-swarm\b/i;
-  const SWARM_CHIP_RE = /^@?gembridge-swarm$/i;
   const TOAST_LABEL = "GemBridge Loop";
   const QUOTA_LIMIT_RE =
     /(?:you(?:'ve| have)?\s+(?:reached|hit)\s+your\s+[^.\n]{0,40}limit|usage\s+limit|message\s+limit|rate\s+limit|quota\s+(?:exceeded|reached)|limit\s+(?:reached|resets?)|too\s+many\s+requests|try\s+again\s+(?:in\s+\d+|at\s+\d+|after\s+\d+)|mencapai\s+batas|batas\s+penggunaan|coba\s+lagi\s+(?:dalam\s+\d+|pukul\s+\d+))/i;
   const NO_PROGRESS_BACKOFF_MIN = [1, 15, 30, 60];
 
   let bindings = {};
-  let swarmBindings = {};
   let continuePrompt = "";
   let lastPathname = normalizeChatPath(window.location.pathname);
   let initialUserQueryCount = document.querySelectorAll("user-query").length;
@@ -28,7 +25,6 @@
   let sending = false;
   let tickRunning = false;
   let pendingAutoAttachUntil = 0;
-  let pendingSwarmAttachUntil = 0;
   let lastSentLoopId = "";
   let lastSentIteration = -1;
   let consecutiveNoProgress = 0;
@@ -38,7 +34,6 @@
   let pollTimerId = null;
   let keepAlivePort = null;
   let keepAliveTimerId = null;
-  const swarmInitSeen = new Set();
 
   function startKeepAlivePort() {
     if (!chrome.runtime?.id) return;
@@ -416,7 +411,6 @@
   async function loadConfig() {
     const data = await chrome.storage.local.get([
       "bindings",
-      "swarmBindings",
       "enabled",
       "pinnedPath",
       "continuePrompt"
@@ -439,32 +433,7 @@
       } catch {}
     }
     bindings = b;
-    swarmBindings =
-      data.swarmBindings && typeof data.swarmBindings === "object" ? { ...data.swarmBindings } : {};
     continuePrompt = String(data.continuePrompt || "").trim();
-  }
-
-  async function saveSwarmBinding(chatPath, patch) {
-    const normPath = normalizeChatPath(chatPath);
-    if (!normPath || normPath === "/") return;
-    const resp = await sendRuntimeMessageOnce({ type: "UPDATE_SWARM_BINDING", chatPath: normPath, patch });
-    if (resp && resp.ok && resp.swarmBindings) {
-      swarmBindings = resp.swarmBindings;
-      return;
-    }
-    const fresh = await chrome.storage.local.get(["swarmBindings"]);
-    const next =
-      fresh.swarmBindings && typeof fresh.swarmBindings === "object" ? { ...fresh.swarmBindings } : {};
-    if (patch === null) {
-      delete next[normPath];
-      if (chatPath !== normPath) delete next[chatPath];
-    } else {
-      next[normPath] = { ...(next[normPath] || {}), ...patch, updatedAt: Date.now() };
-    }
-    swarmBindings = next;
-    try {
-      await chrome.storage.local.set({ swarmBindings: next });
-    } catch {}
   }
 
   async function saveBindingForPath(targetPath, patch) {
@@ -532,10 +501,6 @@
 
   function composerMentionsSkill(composer) {
     return elementMentionsLoopSkill(composer);
-  }
-
-  function composerMentionsSwarm(composer) {
-    return composerMentionsPattern(composer, SWARM_MENTION_RE, SWARM_CHIP_RE);
   }
 
   function showToast(message) {
@@ -612,34 +577,6 @@
     }
   }
 
-  async function tryCompleteSwarmCoordinatorAttach() {
-    if (!chrome.runtime?.id) return;
-    if (pendingSwarmAttachUntil <= Date.now()) return;
-    const currentPath = window.location.pathname;
-    if (!isRealChatPath(currentPath)) return;
-    pendingSwarmAttachUntil = 0;
-
-    await loadConfig();
-    const stResp = await bridgeRequest("/swarm/state", "GET");
-    const sw = stResp.ok && stResp.data?.swarm ? stResp.data.swarm : null;
-    const swarmId = sw && sw.status === "ACTIVE" ? sw.swarm_id : "";
-    await saveSwarmBinding(currentPath, {
-      swarmId,
-      handle: "coordinator",
-      enabled: true
-    });
-    if (swarmId) {
-      const m = currentPath.match(/^\/u\/(\d+)\//);
-      await bridgeRequest("/swarm/spawn-ack", "POST", {
-        swarm_id: swarmId,
-        handle: "coordinator",
-        chat_path: currentPath,
-        account_slot: m ? `u/${m[1]}` : "u/0"
-      });
-    }
-    showToast("Swarm @coordinator attached");
-  }
-
   function armAutoAttachIfTriggered() {
     if (!chrome.runtime?.id || sending) return;
     lastUserSubmitAt = Date.now();
@@ -648,10 +585,6 @@
     if (composerMentionsSkill(composer)) {
       pendingAutoAttachUntil = Date.now() + AUTO_ATTACH_WINDOW_MS;
       tryCompleteAutoAttach();
-    }
-    if (composerMentionsSwarm(composer)) {
-      pendingSwarmAttachUntil = Date.now() + AUTO_ATTACH_WINDOW_MS;
-      tryCompleteSwarmCoordinatorAttach();
     }
   }
 
@@ -727,7 +660,6 @@
         handledQuotaSignature = "";
       }
       await tryCompleteAutoAttach();
-      await tryCompleteSwarmCoordinatorAttach();
       if (sending) return { ok: false, reason: "Already sending" };
 
       const binding = bindings[tickPath] || null;
@@ -917,15 +849,6 @@
     loadConfig().catch(() => {});
   });
 
-  function isInsideExcludedChrome(el) {
-    if (!el || !el.closest) return false;
-    return Boolean(
-      el.closest(
-        'nav, aside, header, [role="navigation"], [role="dialog"], mat-sidenav, bard-sidenav, side-navigation, .sidenav'
-      )
-    );
-  }
-
   function visibleLabelText(el) {
     if (!el) return "";
     const parts = [];
@@ -948,264 +871,6 @@
     return parts.join(" ").replace(/\s+/g, " ").trim();
   }
 
-  function controlLabel(el) {
-    if (!el) return { text: "", aria: "" };
-    const text = visibleLabelText(el);
-    const aria = (el.getAttribute && el.getAttribute("aria-label") ? el.getAttribute("aria-label") : "")
-      .replace(/\s+/g, " ")
-      .trim();
-    return { text, aria };
-  }
-
-  function isTaskControl(el) {
-    const { text, aria } = controlLabel(el);
-    const exactRe = /^(?:task|tasks|tugas)(?:\s+mode)?$/i;
-    const switchRe = /^switch\s+to\s+tasks?(?:\s+mode)?$/i;
-    return exactRe.test(text) || exactRe.test(aria) || switchRe.test(aria);
-  }
-
-  function isChatControl(el) {
-    const { text, aria } = controlLabel(el);
-    const exactRe = /^(?:chat|obrolan)(?:\s+mode)?$/i;
-    const switchRe = /^switch\s+to\s+chat(?:\s+mode)?$/i;
-    return exactRe.test(text) || exactRe.test(aria) || switchRe.test(aria);
-  }
-
-  function isControlSelected(el) {
-    if (!el) return false;
-    const targets = [el];
-    if (el.closest) {
-      const host = el.closest("mat-button-toggle, [role='tab'], [role='radio']");
-      if (host && host !== el) targets.push(host);
-    }
-    for (const node of targets) {
-      if (
-        node.getAttribute?.("aria-selected") === "true" ||
-        node.getAttribute?.("aria-pressed") === "true" ||
-        node.getAttribute?.("aria-checked") === "true" ||
-        node.getAttribute?.("data-selected") === "true" ||
-        node.getAttribute?.("data-active") === "true"
-      ) {
-        return true;
-      }
-      const cls = typeof node.className === "string" ? node.className : "";
-      if (
-        /(?:^|\s)(?:selected|active|is-selected|is-active|mdc-tab--active|mat-mdc-tab-active|mat-button-toggle-checked)(?:\s|$)/i.test(
-          cls
-        )
-      ) {
-        return true;
-      }
-    }
-    return false;
-  }
-
-  function findTaskModeToggle() {
-    const ctrlSel =
-      'button, [role="button"], [role="tab"], [role="radio"], [role="switch"], [role="option"], [role="menuitemradio"]';
-    const candidates = Array.from(document.querySelectorAll(ctrlSel)).filter(
-      (el) => isVisible(el) && !isInsideExcludedChrome(el) && isTaskControl(el)
-    );
-    if (!candidates.length) return null;
-
-    // Priority 1: Task control paired with a nearby Chat control (Chat | Task switcher)
-    for (const el of candidates) {
-      let ancestor = el.parentElement;
-      for (let depth = 0; depth < 4 && ancestor; depth += 1) {
-        const siblings = ancestor.querySelectorAll(ctrlSel);
-        for (const sib of siblings) {
-          if (sib !== el && isVisible(sib) && isChatControl(sib)) {
-            return el;
-          }
-        }
-        ancestor = ancestor.parentElement;
-      }
-    }
-
-    // Priority 2: Task control inside main content / composer region
-    for (const el of candidates) {
-      if (el.closest('main, [role="main"], chat-window, input-area-v2')) {
-        return el;
-      }
-    }
-    return null;
-  }
-
-  async function ensureTaskMode(maxWaitMs = 4000) {
-    const deadline = Date.now() + maxWaitMs;
-    let toggle = null;
-    while (Date.now() < deadline) {
-      toggle = findTaskModeToggle();
-      if (toggle) break;
-      await new Promise((r) => setTimeout(r, 200));
-    }
-    if (!toggle) return { ok: false, reason: "Task toggle not found" };
-    if (isControlSelected(toggle)) return { ok: true, alreadyActive: true };
-
-    try {
-      toggle.click();
-    } catch {
-      return { ok: false, reason: "Click failed" };
-    }
-
-    const settleDeadline = Date.now() + 2500;
-    while (Date.now() < settleDeadline) {
-      await new Promise((r) => setTimeout(r, 150));
-      const fresh = findTaskModeToggle() || toggle;
-      if (isControlSelected(fresh)) {
-        await new Promise((r) => setTimeout(r, 250));
-        return { ok: true, clicked: true };
-      }
-    }
-    // Even if aria-selected isn't reflected, wait briefly for composer transition
-    await new Promise((r) => setTimeout(r, 300));
-    return { ok: true, clicked: true, unconfirmed: true };
-  }
-
-  async function handleSwarmInit(payload) {
-    if (!payload || !payload.swarmId || !payload.handle) return { ok: false, reason: "Invalid payload" };
-    const initKey = `${payload.swarmId}:${payload.handle}`;
-    if (swarmInitSeen.has(initKey)) return { ok: true, deduped: true };
-    swarmInitSeen.add(initKey);
-    // Wait up to 15s for composer to render on newly opened Gemini tab
-    let composer = null;
-    for (let i = 0; i < 30; i++) {
-      composer = findComposer();
-      if (composer) break;
-      await new Promise((r) => setTimeout(r, 500));
-    }
-    if (!composer) {
-      swarmInitSeen.delete(initKey);
-      return { ok: false, reason: "Composer not ready" };
-    }
-
-    const parentHandle = payload.parentHandle || "coordinator";
-    const lines = [
-      `Use @gembridge-swarm and @Gembridge as @${payload.handle} (${payload.role || "worker"}) in swarm ${payload.swarmId} ("${payload.title || ""}").`,
-      `Delegated by: @${parentHandle}`,
-      `Brief: ${payload.brief || payload.goal || ""}`
-    ];
-    if (payload.ownedPaths?.length) lines.push(`Owned files: ${payload.ownedPaths.join(", ")}`);
-    if (payload.forbiddenPaths?.length) lines.push(`Do not touch: ${payload.forbiddenPaths.join(", ")}`);
-    if (payload.worktreePath) lines.push(`Worktree: ${payload.worktreePath} (branch ${payload.branch || ""})`);
-    if (payload.verifyCmd) lines.push(`Verify command: ${payload.verifyCmd}`);
-    if (payload.role === "monitor") {
-      lines.push(
-        "MONITOR RULES: Never edit files, run builds, review code, or do worker tasks. Call swarm_read and swarm_status to check for stalls. Post ONLY to break a real stall: one short post addressed to ONE member (`@handle [stall] #<seq> ...`), citing the post #seq and since when. Never use @all, never reply to replies, and always pass park=true."
-      );
-    } else {
-      lines.push(
-        `Start by calling swarm_read(swarm_id='${payload.swarmId}', handle='${payload.handle}'). Complete your brief, then report back via swarm_post(swarm_id='${payload.swarmId}', handle='${payload.handle}', kind='verdict', body='@${parentHandle} ...', park=true) so @${parentHandle} wakes up automatically.`
-      );
-    }
-
-    let taskModeResult = { ok: false, skipped: true };
-    if ((payload.mode || "task") === "task") {
-      taskModeResult = await ensureTaskMode();
-      // Re-verify composer is mounted after switching from Chat to Task mode
-      for (let i = 0; i < 10; i++) {
-        if (findComposer()) break;
-        await new Promise((r) => setTimeout(r, 250));
-      }
-    }
-
-    sending = true;
-    try {
-      const ok = await injectAndSend(lines.join("\n"));
-      if (!ok) {
-        swarmInitSeen.delete(initKey);
-        return {
-          ok: false,
-          needsFocus: Boolean(document.hidden),
-          reason: document.hidden ? "Background tab suppressed brief send" : "Failed to inject brief"
-        };
-      }
-      lastSendAt = Date.now();
-      showToast(taskModeResult.ok ? `Spawned @${payload.handle} (Task)` : `Spawned @${payload.handle}`);
-    } finally {
-      sending = false;
-    }
-
-    // Wait up to 20s for URL to settle to /u/<slot>/app/<chatId>
-    let rawChatPath = window.location.pathname;
-    for (let i = 0; i < 40; i++) {
-      if (isRealChatPath(window.location.pathname)) {
-        rawChatPath = window.location.pathname;
-        break;
-      }
-      await new Promise((r) => setTimeout(r, 500));
-    }
-    const settled = isRealChatPath(rawChatPath);
-    const chatPath = settled ? normalizeChatPath(rawChatPath) : "";
-    const slotMatch = String(rawChatPath || "").match(/^\/u\/(\d+)\//);
-    const resolvedSlot = slotMatch ? `u/${slotMatch[1]}` : payload.accountSlot || "u/0";
-    if (settled) {
-      await saveSwarmBinding(chatPath, {
-        swarmId: payload.swarmId,
-        handle: payload.handle,
-        enabled: true
-      });
-    }
-    await bridgeRequest("/swarm/spawn-ack", "POST", {
-      swarm_id: payload.swarmId,
-      handle: payload.handle,
-      chat_path: chatPath,
-      account_slot: resolvedSlot
-    });
-    return { ok: true, chatPath, taskMode: Boolean(taskModeResult.ok) };
-  }
-
-  async function handleSwarmTick(swarmId, handle) {
-    if (!chrome.runtime?.id || sending || tickRunning) return { ok: false, reason: "Busy" };
-    const tickPath = normalizeChatPath(window.location.pathname);
-    // Check confirmation cards BEFORE isGenerating()/cooldown so mid-turn tool approvals always surface.
-    if (hasPendingConfirmationCard()) {
-      return { ok: false, waitingConfirmation: true, reason: "Waiting for user confirmation" };
-    }
-    if (isGenerating()) {
-      wasGenerating = true;
-      idleSince = 0;
-      return { ok: false, reason: "Generating" };
-    }
-    if (Date.now() - lastSendAt < MIN_SEND_COOLDOWN_MS) return { ok: false, reason: "Cooldown" };
-    const composer = findComposer();
-    if (!composer && !document.hidden) return { ok: false, reason: "Composer unavailable" };
-    if (composer && composerHasDraft(composer)) return { ok: false, reason: "Composer unavailable or has draft" };
-
-    sending = true;
-    try {
-      const resp = await bridgeRequest("/swarm/next", "POST", { swarm_id: swarmId, handle });
-      if (!resp.ok || resp.offline) return { ok: false, reason: "Bridge offline" };
-      const st = resp.data?.status || "WAITING";
-      if (st === "KILLED" || st === "DONE" || st === "STOPPED") {
-        await saveSwarmBinding(tickPath, null);
-        showToast(`Swarm @${handle} ended (${st})`);
-        return { ok: false, reason: st };
-      }
-      if (resp.data?.should_send && resp.data?.prompt) {
-        if (normalizeChatPath(window.location.pathname) !== tickPath) {
-          return { ok: false, reason: "Navigated away before send" };
-        }
-        if (document.hidden) {
-          return { ok: false, needsFocus: true, reason: "Background tab needs focus to send" };
-        }
-        if (!findComposer()) {
-          return { ok: false, reason: "Composer unavailable" };
-        }
-        const ok = await injectAndSend(resp.data.prompt);
-        if (ok) {
-          lastSendAt = Date.now();
-          idleSince = 0;
-          return { ok: true, reason: `Woke @${handle}` };
-        }
-        return { ok: false, needsFocus: Boolean(document.hidden), reason: document.hidden ? "Background tab suppressed send" : "Failed to inject prompt" };
-      }
-      return { ok: false, reason: st };
-    } finally {
-      sending = false;
-    }
-  }
-
   chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
     if (msg && msg.type === "SEND_NOW") {
       loadConfig()
@@ -1217,14 +882,6 @@
       loadConfig()
         .then(() => tick(false, true))
         .then((res) => sendResponse(res));
-      return true;
-    }
-    if (msg && msg.type === "SWARM_INIT") {
-      handleSwarmInit(msg.payload).then((res) => sendResponse(res));
-      return true;
-    }
-    if (msg && msg.type === "TRIGGER_SWARM_TICK") {
-      handleSwarmTick(msg.swarmId, msg.handle).then((res) => sendResponse(res));
       return true;
     }
     if (msg && msg.type === "CHECK_CONFIRMATION") {

@@ -1,10 +1,10 @@
-/* Serialized per-window tab Focus Queue for GemBridge Loop & Swarm (v0.5.6).
+/* Serialized per-window tab Focus Queue for GemBridge Loop (v0.5.8).
  *
- * Keeps all subagents and loops inside the same browser window without opening
- * separate browser instances. Tabs only take focus when strictly necessary:
- *  - mode="auto": Opera GX background-tab send suppression or initial Task-mode
- *    spawn. Activates each queued tab in FIFO order, runs its action, and
- *    restores the user's previously active tab once the window's queue drains.
+ * Keeps all loops inside the same browser window without opening separate
+ * browser instances. Tabs only take focus when strictly necessary:
+ *  - mode="auto": Opera GX / Chromium background-tab send suppression.
+ *    Activates each queued tab in FIFO order, runs its action, and restores
+ *    the user's previously active tab once the window's queue drains.
  *  - mode="hold": A tab is waiting on a user confirmation card. Activates the
  *    tab, remembers the active pause/hold across drain cycles, and defers other
  *    tabs in that window until the user finishes confirming or switches tabs.

@@ -364,7 +364,7 @@ function loadBackgroundHarness({ storageInit = {}, tabs = [], fetchHandler = nul
   // Prevent initial auto-poll from racing our test assertions and expose internals for test harness
   const patchedSrc =
     src.replace(/pollAll\(\);\s*setInterval\(\(\) => pollAll\(\), 6000\);/, "") +
-    "\nglobalThis.__bgExports = { focusQueue, sendWithFocusFallback, nudgeBoundTabsIfReady, pollSwarmIfActive, pendingSpawns };\n";
+    "\nglobalThis.__bgExports = { focusQueue, sendWithFocusFallback, nudgeBoundTabsIfReady };\n";
   vm.runInNewContext(patchedSrc, sandbox, { filename: "background.js" });
   const bg = sandbox.__bgExports;
   bg.focusQueue.settleMs = 0;
@@ -402,7 +402,7 @@ async function testSendWithFocusFallbackStaleActiveAndWaitingConfirmation() {
   // Pass stale active:true snapshot; needsFocus must still trigger focus & retry
   const res1 = await sandbox.sendWithFocusFallback(
     { id: 20, windowId: 1, active: true },
-    { type: "TRIGGER_SWARM_TICK" }
+    { type: "TRIGGER_TICK" }
   );
   assert.equal(res1.ok, true);
   assert.equal(calls, 2);
@@ -464,51 +464,6 @@ async function testNudgeBoundTabsExpiresStaleAutoAttachWithoutReferenceError() {
   assert.equal(store.bindings["/app/stale0001"], undefined);
   assert.ok(store.bindings["/app/live00002"]);
   assert.deepEqual(nudged, [{ tabId: 30, type: "TRIGGER_TICK" }]);
-}
-
-async function testPendingSpawnsNoDuplicateAndRetryAndPrune() {
-  const initDeliveries = [];
-  const now = Date.now();
-  const { sandbox, store, createdTabs } = loadBackgroundHarness({
-    storageInit: {
-      swarmPendingSpawns: {
-        42: { swarmId: "sw_1", handle: "worker1", createdAt: now - 10000 },
-        99: { swarmId: "sw_old", handle: "stale", createdAt: now - 10000 },
-        77: { swarmId: "sw_1", handle: "worker_expired", createdAt: now - 250000 },
-      },
-    },
-    tabs: [
-      { id: 42, windowId: 1, url: "https://gemini.google.com/app", active: false, status: "complete" },
-    ],
-    fetchHandler: async (url) => {
-      if (url.endsWith("/swarm/state")) {
-        return {
-          ok: true,
-          status: 200,
-          json: async () => ({
-            swarm: { swarm_id: "sw_1", title: "Test", goal: "Fix", status: "ACTIVE" },
-            members: [
-              { handle: "worker1", role: "worker", status: "SPAWNING", chat_path: "", account_slot: "u/0" },
-            ],
-          }),
-        };
-      }
-      return { ok: true, status: 200, json: async () => ({}) };
-    },
-    sendMessageHandler: (tabId, msg) => {
-      if (msg.type === "SWARM_INIT") {
-        initDeliveries.push({ tabId, handle: msg.payload.handle });
-        return { ok: true };
-      }
-      return { ok: true };
-    },
-  });
-
-  // Simulates service worker restart: spawningInFlight is empty, pendingSpawns only in storage
-  await sandbox.pollSwarmIfActive();
-  assert.equal(createdTabs.length, 0, "Must not open duplicate tab when pendingSpawns already tracks worker1");
-  assert.deepEqual(initDeliveries, [{ tabId: 42, handle: "worker1" }]);
-  assert.deepEqual(Object.keys(store.swarmPendingSpawns), [], "Delivered, wrong-swarm, and expired spawns must be pruned");
 }
 
 function makeMockElement(tagName, { attrs = {}, text = "", children = [], visible = true, disabled = false, parent = null } = {}) {
@@ -683,7 +638,7 @@ function loadContentHarness({ pathname = "/app/chat_aaa111", rootChildren = [], 
   const src = fs.readFileSync(path.join(__dirname, "content.js"), "utf8");
   const instrumented = src.replace(
     /loadConfig\(\)\.then\([\s\S]*?\);\s*\}\)\(\);/,
-    "window.__testExports = { hasPendingConfirmationCard, handleSwarmTick, tick, injectAndSend, loadConfig, normalizeChatPath, isRealChatPath }; })();"
+    "window.__testExports = { hasPendingConfirmationCard, tick, injectAndSend, loadConfig, normalizeChatPath, isRealChatPath }; })();"
   );
   vm.runInNewContext(instrumented, sandbox, { filename: "content.js" });
 
@@ -790,53 +745,6 @@ async function testHasPendingConfirmationCardFalsePositivesAndMisses() {
     }),
   ]);
   assert.equal(h.exports.hasPendingConfirmationCard(), true, "alertdialog confirmation card must be detected");
-}
-
-async function testHandleSwarmTickSpaNavigationGuard() {
-  const composer = makeMockElement("textarea", { attrs: { "aria-label": "Enter a prompt" } });
-  composer.value = "";
-  composer.focus = () => {};
-  composer.dispatchEvent = () => {};
-
-  let navTrigger = null;
-  const h = loadContentHarness({
-    pathname: "/app/chat_aaa111",
-    rootChildren: [composer],
-    bridgeResponder: (payload) => {
-      if (payload.type === "BRIDGE_REQUEST" && payload.path === "/swarm/next") {
-        // User navigates SPA to a different chat while /swarm/next is in flight
-        if (navTrigger) navTrigger();
-        return { ok: true, data: { status: "ACTIVE", should_send: true, prompt: "Wake up!" } };
-      }
-      return { ok: true };
-    },
-  });
-  navTrigger = () => {
-    h.locationObj.pathname = "/app/chat_bbb222";
-  };
-
-  const res = await h.exports.handleSwarmTick("sw_1", "worker1");
-  assert.equal(res.ok, false);
-  assert.equal(res.reason, "Navigated away before send");
-  assert.equal(composer.value, "", "Must not inject prompt into the newly navigated chat");
-
-  // When swarm ends (DONE) while user navigated away, unbind original tickPath, not new path
-  const h2 = loadContentHarness({
-    pathname: "/app/chat_aaa111",
-    rootChildren: [composer],
-    bridgeResponder: (payload) => {
-      if (payload.type === "BRIDGE_REQUEST" && payload.path === "/swarm/next") {
-        h2.locationObj.pathname = "/app/chat_bbb222";
-        return { ok: true, data: { status: "DONE" } };
-      }
-      return { ok: true, swarmBindings: {} };
-    },
-  });
-  await h2.exports.handleSwarmTick("sw_1", "worker1");
-  const unbindCall = h2.sentMessages.find((m) => m.type === "UPDATE_SWARM_BINDING");
-  assert.ok(unbindCall, "Should send serialized UPDATE_SWARM_BINDING");
-  assert.equal(unbindCall.chatPath, "/app/chat_aaa111");
-  assert.equal(unbindCall.patch, null);
 }
 
 async function testPopupTaskPathSupport() {
@@ -979,21 +887,21 @@ async function testManualTabSwitchReleasesHoldAndClearCooldownAllowsNextCard() {
   assert.deepEqual(focused, [20, 21, 10, 20]);
 }
 
-async function testBusyLoopAndSwarmTabsCheckedForConfirmationWhileSleepingSkipped() {
+async function testBusyLoopTabsCheckedForConfirmationWhileSleepingSkipped() {
   const sent = [];
   const { sandbox, activatedTabs } = loadBackgroundHarness({
     storageInit: {
       bindings: {
         "/app/busy_loop01": { loopId: "lp_busy0001", enabled: true, createdAt: Date.now() },
         "/app/sleep_loop1": { loopId: "lp_sleep001", enabled: true, createdAt: Date.now() },
+        "/app/busy_loop02": { loopId: "lp_busy0002", enabled: true, createdAt: Date.now() },
       },
     },
     tabs: [
       { id: 10, windowId: 1, url: "https://gemini.google.com/app/userchat01", active: true },
       { id: 31, windowId: 1, url: "https://gemini.google.com/app/busy_loop01", active: false },
       { id: 32, windowId: 1, url: "https://gemini.google.com/app/sleep_loop1", active: false },
-      { id: 41, windowId: 1, url: "https://gemini.google.com/app/swarm_busy1", active: false },
-      { id: 42, windowId: 1, url: "https://gemini.google.com/app/swarm_wait1", active: false },
+      { id: 33, windowId: 1, url: "https://gemini.google.com/app/busy_loop02", active: false },
     ],
     fetchHandler: async (url) => {
       if (url.endsWith("/loops")) {
@@ -1005,19 +913,7 @@ async function testBusyLoopAndSwarmTabsCheckedForConfirmationWhileSleepingSkippe
             loops: [
               { loop_id: "lp_busy0001", status: "BUSY" },
               { loop_id: "lp_sleep001", status: "SLEEPING" },
-            ],
-          }),
-        };
-      }
-      if (url.endsWith("/swarm/state")) {
-        return {
-          ok: true,
-          status: 200,
-          json: async () => ({
-            swarm: { swarm_id: "sw_busy", title: "Busy Test", goal: "Test", status: "ACTIVE" },
-            members: [
-              { handle: "worker1", role: "worker", status: "BUSY", chat_path: "/app/swarm_busy1" },
-              { handle: "worker2", role: "worker", status: "WAITING", chat_path: "/app/swarm_wait1" },
+              { loop_id: "lp_busy0002", status: "BUSY" },
             ],
           }),
         };
@@ -1026,10 +922,7 @@ async function testBusyLoopAndSwarmTabsCheckedForConfirmationWhileSleepingSkippe
     },
     sendMessageHandler: (tabId, msg) => {
       sent.push({ tabId, type: msg.type });
-      if (tabId === 31 && msg.type === "CHECK_CONFIRMATION") {
-        return { ok: true, waitingConfirmation: true };
-      }
-      if (tabId === 41 && msg.type === "CHECK_CONFIRMATION") {
+      if ((tabId === 31 || tabId === 33) && msg.type === "CHECK_CONFIRMATION") {
         return { ok: true, waitingConfirmation: true };
       }
       return { ok: true, waitingConfirmation: false };
@@ -1037,20 +930,22 @@ async function testBusyLoopAndSwarmTabsCheckedForConfirmationWhileSleepingSkippe
   });
 
   await sandbox.nudgeBoundTabsIfReady();
-  assert.ok(sent.some((s) => s.tabId === 31 && s.type === "CHECK_CONFIRMATION"), "BUSY loop must be checked for confirmation");
+  assert.ok(sent.some((s) => s.tabId === 31 && s.type === "CHECK_CONFIRMATION"), "BUSY loop 1 must be checked for confirmation");
+  assert.ok(sent.some((s) => s.tabId === 33 && s.type === "CHECK_CONFIRMATION"), "BUSY loop 2 must be checked for confirmation");
   assert.ok(!sent.some((s) => s.tabId === 32), "SLEEPING loop must never be checked or focused");
-  assert.deepEqual(activatedTabs, [31], "BUSY loop with confirmation card must be focused");
-
-  // Swarm BUSY worker is checked, but deferred while tab 31 is actively held for confirmation!
-  await sandbox.pollSwarmIfActive();
-  assert.ok(sent.some((s) => s.tabId === 41 && s.type === "CHECK_CONFIRMATION"), "BUSY swarm member must be checked");
-  assert.ok(!sent.some((s) => s.tabId === 42), "WAITING swarm member must never be checked");
-  assert.deepEqual(activatedTabs, [31], "Must not steal focus from held tab 31 while confirmation card is still open");
+  assert.deepEqual(activatedTabs, [31], "First BUSY loop with confirmation card must be focused while second is deferred");
 }
 
 async function testConfirmationDetectedDuringGeneratingInContent() {
-  const h = loadContentHarness();
-  // Stop button visible (isGenerating() === true) AND confirmation card visible simultaneously
+  const h = loadContentHarness({
+    pathname: "/app/loop_confirm1",
+    storageInit: {
+      bindings: {
+        "/app/loop_confirm1": { loopId: "lp_conf0001", enabled: true, createdAt: Date.now() },
+      },
+    },
+  });
+  await h.exports.loadConfig();
   h.setRootChildren([
     makeMockElement("button", { attrs: { "data-test-id": "stop-button" }, text: "Stop" }),
     makeMockElement("model-response", {
@@ -1064,7 +959,7 @@ async function testConfirmationDetectedDuringGeneratingInContent() {
       ],
     }),
   ]);
-  const res = await h.exports.handleSwarmTick("sw_1", "worker1");
+  const res = await h.exports.tick(false, true);
   assert.equal(res.ok, false);
   assert.equal(res.waitingConfirmation, true, "Confirmation card must be detected even while Stop button is visible");
 }
@@ -1202,14 +1097,12 @@ async function testInjectAndSendDoesNotFalsePositiveWhenTextWipedWithoutSendButt
   await testClearTabClearsPrevActiveAndHeldTab();
   await testSendWithFocusFallbackStaleActiveAndWaitingConfirmation();
   await testNudgeBoundTabsExpiresStaleAutoAttachWithoutReferenceError();
-  await testPendingSpawnsNoDuplicateAndRetryAndPrune();
   await testHasPendingConfirmationCardFalsePositivesAndMisses();
-  await testHandleSwarmTickSpaNavigationGuard();
   await testPopupTaskPathSupport();
   await testHoldPersistsAcrossDrainsAndDefersOtherTabsUntilPauseEnds();
   await testUserAlreadyOnConfirmingTabNotInterrupted();
   await testManualTabSwitchReleasesHoldAndClearCooldownAllowsNextCard();
-  await testBusyLoopAndSwarmTabsCheckedForConfirmationWhileSleepingSkipped();
+  await testBusyLoopTabsCheckedForConfirmationWhileSleepingSkipped();
   await testConfirmationDetectedDuringGeneratingInContent();
   await testHiddenLoopTickRequestsFocusWithoutFalseSendOrBackoff();
   await testBackgroundRequestSendFocusSwitchesAndRestoresTab();
