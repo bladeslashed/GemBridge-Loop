@@ -153,23 +153,72 @@
     return txt.length > 0;
   }
 
-  function hasPendingConfirmationCard() {
-    const confirmRe = /^(?:confirm|allow|approve|run|continue|accept|yes,?\s*allow|izinkan|setuju|konfirmasi)$/i;
-    const cancelRe = /^(?:cancel|deny|decline|reject|no|batal|tolak)$/i;
-    const containers = document.querySelectorAll(
-      'model-response, [role="dialog"], [data-test-id*="confirm" i], [data-test-id*="approval" i]'
+  function isButtonDisabled(btn) {
+    return Boolean(
+      !btn ||
+      btn.disabled ||
+      btn.hasAttribute?.("disabled") ||
+      btn.getAttribute?.("aria-disabled") === "true"
     );
-    for (const box of containers) {
+  }
+
+  function isInsideCodeBlock(el) {
+    return Boolean(el && el.closest && el.closest("pre, code, code-block, .code-block, .code-block-decoration"));
+  }
+
+  function buttonsShareInnerContainer(a, b, rootBox, maxHops = 4) {
+    const ancestors = new Set();
+    let cur = a.parentElement;
+    for (let i = 0; i < maxHops && cur && cur !== rootBox; i += 1) {
+      ancestors.add(cur);
+      cur = cur.parentElement;
+    }
+    cur = b.parentElement;
+    for (let i = 0; i < maxHops && cur && cur !== rootBox; i += 1) {
+      if (ancestors.has(cur)) return true;
+      cur = cur.parentElement;
+    }
+    return false;
+  }
+
+  function hasPendingConfirmationCard() {
+    const confirmRe =
+      /^(?:confirm|allow|allow\s+once|always\s+allow|allow\s+always|allow\s+this\s+time|approve|approve\s*(?:&|and)\s*run|confirm\s*(?:&|and)\s*run|run|run\s+tool|continue|proceed|accept|yes,?\s*(?:allow|continue|proceed)|izinkan|izinkan\s+sekali|selalu\s+izinkan|setuju|konfirmasi)$/i;
+    const cancelRe =
+      /^(?:cancel|deny|decline|reject|don'?t\s+allow|do\s+not\s+allow|never\s+allow|no|batal|tolak|jangan\s+izinkan)$/i;
+
+    const containers = [];
+    for (const el of document.querySelectorAll(
+      '[role="dialog"], [role="alertdialog"], [data-test-id*="confirm" i], [data-test-id*="approval" i]'
+    )) {
+      containers.push({ box: el, requireInnerContainer: false });
+    }
+    // Only inspect the latest model-response (never stale historical turns, and not if a newer user-query followed)
+    const turns = document.querySelectorAll("model-response, user-query");
+    if (turns.length > 0) {
+      const latestTurn = turns[turns.length - 1];
+      if ((latestTurn.tagName || "").toLowerCase() === "model-response") {
+        containers.push({ box: latestTurn, requireInnerContainer: true });
+      }
+    }
+
+    for (const { box, requireInnerContainer } of containers) {
       if (!isVisible(box)) continue;
-      let hasConfirm = false;
-      let hasCancel = false;
+      const confirmBtns = [];
+      const cancelBtns = [];
       for (const btn of box.querySelectorAll('button, [role="button"]')) {
-        if (!isVisible(btn) || btn.disabled) continue;
-        const lbl = (btn.innerText || btn.textContent || btn.getAttribute("aria-label") || "").trim();
-        if (!lbl || lbl.length > 32) continue;
-        if (confirmRe.test(lbl)) hasConfirm = true;
-        else if (cancelRe.test(lbl)) hasCancel = true;
-        if (hasConfirm && hasCancel) return true;
+        if (!isVisible(btn) || isButtonDisabled(btn) || isInsideCodeBlock(btn)) continue;
+        const lbl = (visibleLabelText(btn) || btn.getAttribute?.("aria-label") || "").replace(/\s+/g, " ").trim();
+        if (!lbl || lbl.length > 36) continue;
+        if (confirmRe.test(lbl)) confirmBtns.push(btn);
+        else if (cancelRe.test(lbl)) cancelBtns.push(btn);
+      }
+      if (confirmBtns.length === 0 || cancelBtns.length === 0) continue;
+      if (!requireInnerContainer) return true;
+      for (const cBtn of confirmBtns) {
+        for (const xBtn of cancelBtns) {
+          if (buttonsShareInnerContainer(cBtn, xBtn, box, 4)) return true;
+        }
       }
     }
     return false;
@@ -392,6 +441,12 @@
 
   async function saveSwarmBinding(chatPath, patch) {
     const normPath = normalizeChatPath(chatPath);
+    if (!normPath || normPath === "/") return;
+    const resp = await sendRuntimeMessageOnce({ type: "UPDATE_SWARM_BINDING", chatPath: normPath, patch });
+    if (resp && resp.ok && resp.swarmBindings) {
+      swarmBindings = resp.swarmBindings;
+      return;
+    }
     const fresh = await chrome.storage.local.get(["swarmBindings"]);
     const next =
       fresh.swarmBindings && typeof fresh.swarmBindings === "object" ? { ...fresh.swarmBindings } : {};
@@ -399,7 +454,7 @@
       delete next[normPath];
       if (chatPath !== normPath) delete next[chatPath];
     } else {
-      next[normPath] = { ...(next[normPath] || {}), ...patch };
+      next[normPath] = { ...(next[normPath] || {}), ...patch, updatedAt: Date.now() };
     }
     swarmBindings = next;
     try {
@@ -434,7 +489,7 @@
   }
 
   function normalizeChatPath(p) {
-    const raw = String(p || "").replace(/\/+$/, "");
+    const raw = String(p || "").split(/[?#]/)[0].replace(/\/+$/, "");
     // Canonicalize /u/0/... to /... so default account 0 never duplicates bindings,
     // while /u/1/, /u/2/, /u/3/, /u/10/, ... remain distinct per-account paths.
     return raw.replace(/^\/u\/0(?=\/|$)/, "") || "/";
@@ -718,11 +773,11 @@
       if (!force && !fromAlarm && now - idleSince < SETTLE_MS) return { ok: false, reason: "Settling" };
       if (!force && now - lastSendAt < MIN_SEND_COOLDOWN_MS) return { ok: false, reason: "Cooldown" };
 
-      const composer = findComposer();
-      if (!composer) return { ok: false, reason: "Composer not found on page" };
       if (!force && hasPendingConfirmationCard()) {
         return { ok: false, waitingConfirmation: true, reason: "Waiting for user confirmation" };
       }
+      const composer = findComposer();
+      if (!composer) return { ok: false, reason: "Composer not found on page" };
       if (!force && composerHasDraft(composer)) return { ok: false, reason: "Draft text in composer" };
 
       const cleanOverride = String(overrideLoopId || "").trim();
@@ -768,7 +823,7 @@
           return { ok: false, reason: "Bridge offline (run start-bridge.bat)" };
         }
         if (!resp.ok) {
-          return { ok: false, reason: resp.data?.error || `Bridge error (${resp.status || "unknown"})` };
+          return { ok: false, reason: resp.data?.error || `Bridge error (${resp.statusCode || resp.status || "unknown"})` };
         }
 
         const st = resp.data?.status || "IDLE";
@@ -1047,41 +1102,48 @@
     }
 
     // Wait up to 20s for URL to settle to /u/<slot>/app/<chatId>
-    let chatPath = window.location.pathname;
+    let rawChatPath = window.location.pathname;
     for (let i = 0; i < 40; i++) {
       if (isRealChatPath(window.location.pathname)) {
-        chatPath = window.location.pathname;
+        rawChatPath = window.location.pathname;
         break;
       }
       await new Promise((r) => setTimeout(r, 500));
     }
-    await saveSwarmBinding(chatPath, {
-      swarmId: payload.swarmId,
-      handle: payload.handle,
-      enabled: true
-    });
+    const settled = isRealChatPath(rawChatPath);
+    const chatPath = settled ? normalizeChatPath(rawChatPath) : "";
+    const slotMatch = String(rawChatPath || "").match(/^\/u\/(\d+)\//);
+    const resolvedSlot = slotMatch ? `u/${slotMatch[1]}` : payload.accountSlot || "u/0";
+    if (settled) {
+      await saveSwarmBinding(chatPath, {
+        swarmId: payload.swarmId,
+        handle: payload.handle,
+        enabled: true
+      });
+    }
     await bridgeRequest("/swarm/spawn-ack", "POST", {
       swarm_id: payload.swarmId,
       handle: payload.handle,
       chat_path: chatPath,
-      account_slot: payload.accountSlot || "u/0"
+      account_slot: resolvedSlot
     });
     return { ok: true, chatPath, taskMode: Boolean(taskModeResult.ok) };
   }
 
   async function handleSwarmTick(swarmId, handle) {
     if (!chrome.runtime?.id || sending || tickRunning) return { ok: false, reason: "Busy" };
+    const tickPath = normalizeChatPath(window.location.pathname);
     if (isGenerating()) {
       wasGenerating = true;
       idleSince = 0;
       return { ok: false, reason: "Generating" };
     }
     if (Date.now() - lastSendAt < MIN_SEND_COOLDOWN_MS) return { ok: false, reason: "Cooldown" };
-    const composer = findComposer();
-    if (!composer || composerHasDraft(composer)) return { ok: false, reason: "Composer unavailable or has draft" };
     if (hasPendingConfirmationCard()) {
       return { ok: false, waitingConfirmation: true, reason: "Waiting for user confirmation" };
     }
+    const composer = findComposer();
+    if (!composer || composerHasDraft(composer)) return { ok: false, reason: "Composer unavailable or has draft" };
 
     sending = true;
     try {
@@ -1089,11 +1151,14 @@
       if (!resp.ok || resp.offline) return { ok: false, reason: "Bridge offline" };
       const st = resp.data?.status || "WAITING";
       if (st === "KILLED" || st === "DONE" || st === "STOPPED") {
-        await saveSwarmBinding(window.location.pathname, null);
+        await saveSwarmBinding(tickPath, null);
         showToast(`Swarm @${handle} ended (${st})`);
         return { ok: false, reason: st };
       }
       if (resp.data?.should_send && resp.data?.prompt) {
+        if (normalizeChatPath(window.location.pathname) !== tickPath) {
+          return { ok: false, reason: "Navigated away before send" };
+        }
         const ok = await injectAndSend(resp.data.prompt);
         if (ok) {
           lastSendAt = Date.now();

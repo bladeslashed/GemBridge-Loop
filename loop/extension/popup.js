@@ -83,7 +83,7 @@ function escapeHtml(s) {
 }
 
 function normalizeChatPath(pathname) {
-  const raw = String(pathname || "").replace(/\/+$/, "");
+  const raw = String(pathname || "").split(/[?#]/)[0].replace(/\/+$/, "");
   return raw.replace(/^\/u\/0(?=\/|$)/, "") || "/";
 }
 
@@ -94,7 +94,7 @@ function parseAccountTag(pathname) {
 
 function shortChatId(pathname) {
   const p = String(pathname || "");
-  const mApp = p.match(/\/app\/([A-Za-z0-9_-]+)/);
+  const mApp = p.match(/\/(?:app|tasks?)\/([A-Za-z0-9_-]+)/);
   if (mApp) return mApp[1].slice(0, 8);
   const mGem = p.match(/\/gem\/[A-Za-z0-9_-]+\/([A-Za-z0-9_-]+)/);
   if (mGem) return `gem:${mGem[1].slice(0, 6)}`;
@@ -103,7 +103,7 @@ function shortChatId(pathname) {
 
 function isRealChatPath(pathname) {
   const norm = normalizeChatPath(pathname);
-  return /^\/(?:u\/\d+\/)?(?:app\/[A-Za-z0-9_-]{6,}|gem\/[A-Za-z0-9_-]+\/[A-Za-z0-9_-]{6,})$/.test(norm);
+  return /^\/(?:u\/\d+\/)?(?:(?:app|tasks?)\/[A-Za-z0-9_-]{6,}|gem\/[A-Za-z0-9_-]+\/[A-Za-z0-9_-]{6,})$/.test(norm);
 }
 
 function setActionMsg(text) {

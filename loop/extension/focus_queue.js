@@ -25,7 +25,7 @@
       this.postSendMs = options.postSendMs ?? DEFAULT_POST_SEND_MS;
       this.holdCooldownMs = options.holdCooldownMs ?? DEFAULT_HOLD_COOLDOWN_MS;
 
-      // windowKey -> { items: [], draining: false, prevActiveTabId: null, heldByUser: false }
+      // windowKey -> { items: [], draining: false, prevActiveTabId: null, heldByUser: false, heldTabId: null }
       this.windows = new Map();
       // tabId -> timestamp of last "hold" (confirmation-card) focus
       this.lastHoldByTab = new Map();
@@ -35,7 +35,7 @@
       const key = windowId == null ? "default" : String(windowId);
       let st = this.windows.get(key);
       if (!st) {
-        st = { items: [], draining: false, prevActiveTabId: null, heldByUser: false };
+        st = { items: [], draining: false, prevActiveTabId: null, heldByUser: false, heldTabId: null };
         this.windows.set(key, st);
       }
       return st;
@@ -81,6 +81,11 @@
     clearTab(tabId) {
       this.lastHoldByTab.delete(tabId);
       for (const st of this.windows.values()) {
+        if (st.prevActiveTabId === tabId) st.prevActiveTabId = null;
+        if (st.heldTabId === tabId) {
+          st.heldTabId = null;
+          st.heldByUser = false;
+        }
         for (let i = st.items.length - 1; i >= 0; i--) {
           if (st.items[i].tabId === tabId) {
             const [removed] = st.items.splice(i, 1);
@@ -101,8 +106,10 @@
     }
 
     async _drain(windowId, st) {
+      const key = windowId == null ? "default" : String(windowId);
       st.draining = true;
       st.heldByUser = false;
+      st.heldTabId = null;
       try {
         try {
           st.prevActiveTabId = await this.getActiveTabId(windowId);
@@ -111,7 +118,6 @@
         }
 
         let lastActivatedTabId = null;
-        let heldTabId = null;
         while (st.items.length > 0) {
           const item = st.items.shift();
           try {
@@ -121,7 +127,7 @@
             if (item.mode === "hold") {
               this.lastHoldByTab.set(item.tabId, this.now());
               st.heldByUser = true;
-              heldTabId = item.tabId;
+              st.heldTabId = item.tabId;
               const res = item.run ? await item.run() : { ok: true, focusedForConfirmation: true };
               item.resolve(res);
               continue;
@@ -132,7 +138,7 @@
             if (res && res.waitingConfirmation) {
               this.lastHoldByTab.set(item.tabId, this.now());
               st.heldByUser = true;
-              heldTabId = item.tabId;
+              st.heldTabId = item.tabId;
             } else if (this.postSendMs > 0) {
               await this.sleep(this.postSendMs);
             }
@@ -142,15 +148,22 @@
           }
         }
 
-        const restoreTabId = st.heldByUser ? heldTabId : st.prevActiveTabId;
-        if (restoreTabId && restoreTabId !== lastActivatedTabId) {
+        const restoreTabId = st.heldByUser ? st.heldTabId : st.prevActiveTabId;
+        if (st.items.length === 0 && restoreTabId && restoreTabId !== lastActivatedTabId) {
           try {
             await this.activateTab(restoreTabId);
           } catch {}
         }
       } finally {
         st.prevActiveTabId = null;
+        st.heldTabId = null;
+        st.heldByUser = false;
         st.draining = false;
+        if (st.items.length > 0) {
+          this._drain(windowId, st);
+        } else if (this.windows.get(key) === st) {
+          this.windows.delete(key);
+        }
       }
     }
   }
