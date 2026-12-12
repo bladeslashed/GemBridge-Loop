@@ -179,7 +179,7 @@ class SwarmStore:
                     account_slot TEXT NOT NULL DEFAULT 'u/0',
                     chat_path TEXT NOT NULL DEFAULT '',
                     parent_handle TEXT NOT NULL DEFAULT '',
-                    open_in_new_window INTEGER NOT NULL DEFAULT 0,
+                    open_in_new_window INTEGER NOT NULL DEFAULT 1,
                     last_read_post_id INTEGER NOT NULL DEFAULT 0,
                     locked_until TEXT NOT NULL DEFAULT '',
                     created_at TEXT NOT NULL,
@@ -207,7 +207,7 @@ class SwarmStore:
             )
             for col_def in (
                 "parent_handle TEXT NOT NULL DEFAULT ''",
-                "open_in_new_window INTEGER NOT NULL DEFAULT 0",
+                "open_in_new_window INTEGER NOT NULL DEFAULT 1",
             ):
                 try:
                     conn.execute(f"ALTER TABLE swarm_members ADD COLUMN {col_def}")
@@ -235,7 +235,7 @@ class SwarmStore:
             "account_slot": row["account_slot"],
             "chat_path": row["chat_path"],
             "parent_handle": row["parent_handle"] if "parent_handle" in row.keys() else "",
-            "open_in_new_window": bool(row["open_in_new_window"]) if "open_in_new_window" in row.keys() else False,
+            "open_in_new_window": bool(row["open_in_new_window"]) if "open_in_new_window" in row.keys() else True,
             "last_read_post_id": int(row["last_read_post_id"] or 0),
             "unread_hint": max(0, int(max_post_id) - int(row["last_read_post_id"] or 0)),
             "locked_until": locked_until,
@@ -333,6 +333,7 @@ class SwarmStore:
                     "worktree_path": wt_path,
                     "branch": wt_branch,
                     "account_slot": slot,
+                    "open_in_new_window": bool(spec.get("open_in_new_window", True)),
                 }
             )
 
@@ -376,9 +377,9 @@ class SwarmStore:
                     INSERT INTO swarm_members (
                         id, swarm_id, handle, role, status, brief, owned_paths_json,
                         forbidden_paths_json, verify_cmd, worktree_path, branch,
-                        account_slot, chat_path, last_read_post_id, locked_until,
+                        account_slot, chat_path, open_in_new_window, last_read_post_id, locked_until,
                         created_at, updated_at
-                    ) VALUES (?, ?, ?, ?, 'SPAWNING', ?, ?, ?, ?, ?, ?, ?, '', 0, '', ?, ?)
+                    ) VALUES (?, ?, ?, ?, 'SPAWNING', ?, ?, ?, ?, ?, ?, ?, '', ?, 0, '', ?, ?)
                     """,
                     (
                         w["id"],
@@ -392,6 +393,7 @@ class SwarmStore:
                         w["worktree_path"],
                         w["branch"],
                         w["account_slot"],
+                        1 if w["open_in_new_window"] else 0,
                         now,
                         now,
                     ),
@@ -445,7 +447,7 @@ class SwarmStore:
         repo_root: str = "",
         base_branch: str = "",
         account_slot: str = "",
-        open_in_new_window: bool = False,
+        open_in_new_window: bool = True,
         park_parent: bool = False,
     ) -> dict[str, Any]:
         """Dynamically delegate a subagent that the extension spawns by opening a new Gemini chat."""

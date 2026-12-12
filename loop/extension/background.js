@@ -235,6 +235,29 @@ function sendTabMessage(tabId, msg) {
   });
 }
 
+async function sendWithFocusFallback(tab, msg) {
+  let res = await sendTabMessage(tab.id, msg);
+  if (res.missingReceiver) {
+    await injectIntoTab(tab.id);
+    res = await sendTabMessage(tab.id, msg);
+  }
+  if (res && res.needsFocus && !tab.active && tab.windowId != null) {
+    let prevActiveId = null;
+    try {
+      const activeTabs = await chrome.tabs.query({ windowId: tab.windowId, active: true });
+      prevActiveId = activeTabs?.[0]?.id ?? null;
+      await chrome.tabs.update(tab.id, { active: true });
+      await new Promise((r) => setTimeout(r, 250));
+      res = await sendTabMessage(tab.id, msg);
+      if (prevActiveId && prevActiveId !== tab.id) {
+        await new Promise((r) => setTimeout(r, 600));
+        await chrome.tabs.update(prevActiveId, { active: true }).catch(() => {});
+      }
+    } catch {}
+  }
+  return res;
+}
+
 async function nudgeBoundTabsIfReady() {
   if (pollInFlight) return;
   pollInFlight = true;
@@ -318,11 +341,7 @@ async function nudgeBoundTabsIfReady() {
         continue;
       }
 
-      let res = await sendTabMessage(tabId, { type: "TRIGGER_TICK" });
-      if (res.missingReceiver) {
-        await injectIntoTab(tabId);
-        await sendTabMessage(tabId, { type: "TRIGGER_TICK" });
-      }
+      await sendWithFocusFallback(tab, { type: "TRIGGER_TICK" });
     }
   } finally {
     pollInFlight = false;
@@ -393,8 +412,9 @@ async function pollSwarmIfActive() {
       const targetUrl = slot === "u/0" ? "https://gemini.google.com/app" : `https://gemini.google.com/${slot}/app`;
       try {
         let createdTabId = null;
-        if (m.open_in_new_window) {
-          const win = await chrome.windows.create({ url: targetUrl, focused: false });
+        const useNewWindow = m.open_in_new_window !== false;
+        if (useNewWindow) {
+          const win = await chrome.windows.create({ url: targetUrl, focused: false, type: "normal" });
           createdTabId = win?.tabs?.[0]?.id || null;
         } else {
           const created = await chrome.tabs.create({ url: targetUrl, active: false });
@@ -452,19 +472,7 @@ async function pollSwarmIfActive() {
         continue;
       }
 
-      let res = await sendTabMessage(tabId, {
-        type: "TRIGGER_SWARM_TICK",
-        swarmId: sw.swarm_id,
-        handle: m.handle
-      });
-      if (res.missingReceiver) {
-        await injectIntoTab(tabId);
-        await sendTabMessage(tabId, {
-          type: "TRIGGER_SWARM_TICK",
-          swarmId: sw.swarm_id,
-          handle: m.handle
-        });
-      }
+      await sendWithFocusFallback(tab, { type: "TRIGGER_SWARM_TICK", swarmId: sw.swarm_id, handle: m.handle });
     }
   }
   } finally {

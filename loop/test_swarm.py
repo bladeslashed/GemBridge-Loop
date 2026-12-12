@@ -150,7 +150,33 @@ def test_bridge_swarm_delegate_endpoint() -> None:
             srv.server_close()
 
 
+
+
+def test_default_open_in_new_window() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        store = SwarmStore(Path(tmp) / "loops.db")
+        created = store.create_swarm(
+            title="Window Default Test",
+            goal="Verify workers default to dedicated windows",
+            workers=[
+                {"handle": "w_default", "brief": "default window"},
+                {"handle": "w_tab", "brief": "explicit tab", "open_in_new_window": False},
+            ],
+        )
+        by_h = {m["handle"]: m for m in created["members"]}
+        assert by_h["w_default"]["open_in_new_window"] is True
+        assert by_h["w_tab"]["open_in_new_window"] is False
+        store.delegate_subagent(swarm_id=created["swarm"]["swarm_id"], handle="d_win", brief="default win")
+        d_tab = store.delegate_subagent(
+            swarm_id=created["swarm"]["swarm_id"], handle="d_tab", brief="tab", open_in_new_window=False
+        )
+        by_h2 = {m["handle"]: m for m in store.get_swarm_state(swarm_id=created["swarm"]["swarm_id"])["members"]}
+        assert by_h2["d_win"]["open_in_new_window"] is True
+        assert by_h2["d_tab"]["open_in_new_window"] is False
+
+
 if __name__ == "__main__":
     test_adhoc_delegate_and_parent_wakeup()
     test_bridge_swarm_delegate_endpoint()
+    test_default_open_in_new_window()
     print("ALL SWARM TESTS PASSED")

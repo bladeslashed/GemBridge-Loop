@@ -311,7 +311,7 @@ TOOLS: list[dict[str, Any]] = [
                 "repo_root": {"type": "string"},
                 "base_branch": {"type": "string"},
                 "account_slot": {"type": "string", "description": "Optional Google account slot (e.g. 'u/0', 'u/1', 'u/2', 'u/3'); auto round-robin if omitted."},
-                "open_in_new_window": {"type": "boolean", "default": False, "description": "Open the subagent chat in a new Chrome window instead of a tab."},
+                "open_in_new_window": {"type": "boolean", "default": True, "description": "Open the subagent in a dedicated browser window (default true to prevent background-tab throttling)."},
                 "park_parent": {"type": "boolean", "default": False, "description": "Park parent_handle in WAITING state immediately until the subagent @mentions it."},
             },
         },
@@ -517,7 +517,7 @@ def _handle_tool_call(store: LoopStore, swarm_store: SwarmStore, name: str, args
                 repo_root=args.get("repo_root") or "",
                 base_branch=args.get("base_branch") or "",
                 account_slot=args.get("account_slot") or "",
-                open_in_new_window=_bool_arg(args, "open_in_new_window", False),
+                open_in_new_window=_bool_arg(args, "open_in_new_window", True),
                 park_parent=_bool_arg(args, "park_parent", False),
             )
         elif name == "swarm_read":

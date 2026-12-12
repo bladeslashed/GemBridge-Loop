@@ -276,7 +276,24 @@
         new KeyboardEvent("keydown", { key: "Enter", code: "Enter", keyCode: 13, bubbles: true })
       );
     }
-    await new Promise((r) => setTimeout(r, 100));
+    // Verify the message actually submitted instead of being suppressed in a background tab
+    for (let i = 0; i < 4; i++) {
+      await new Promise((r) => setTimeout(r, 150));
+      const cur = findComposer();
+      const remaining = cur
+        ? (cur.tagName === "TEXTAREA" ? cur.value || "" : cur.innerText || cur.textContent || "").trim()
+        : "";
+      if (!remaining || isGenerating()) return true;
+    }
+    if (document.hidden) {
+      const cur = findComposer();
+      if (cur) {
+        if (cur.tagName === "TEXTAREA") cur.value = "";
+        else cur.textContent = "";
+        cur.dispatchEvent(new Event("input", { bubbles: true }));
+      }
+      return false;
+    }
     return true;
   }
 
@@ -779,7 +796,7 @@
             lastSentIteration = respIter;
             return { ok: true, reason: `Sent continuation for ${respLoopId || "active loop"}` };
           }
-          return { ok: false, reason: "Failed to inject prompt" };
+          return { ok: false, needsFocus: Boolean(document.hidden), reason: document.hidden ? "Background tab suppressed send" : "Failed to inject prompt" };
         }
         return { ok: false, reason: `Loop status is ${st}` };
       } finally {
@@ -1045,6 +1062,7 @@
           idleSince = 0;
           return { ok: true, reason: `Woke @${handle}` };
         }
+        return { ok: false, needsFocus: Boolean(document.hidden), reason: document.hidden ? "Background tab suppressed send" : "Failed to inject prompt" };
       }
       return { ok: false, reason: st };
     } finally {

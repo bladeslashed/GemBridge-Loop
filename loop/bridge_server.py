@@ -281,7 +281,7 @@ class BridgeHandler(BaseHTTPRequestHandler):
                     repo_root=str(body.get("repo_root") or ""),
                     base_branch=str(body.get("base_branch") or ""),
                     account_slot=str(body.get("account_slot") or ""),
-                    open_in_new_window=self._as_bool(body.get("open_in_new_window"), False),
+                    open_in_new_window=self._as_bool(body.get("open_in_new_window"), True),
                     park_parent=self._as_bool(body.get("park_parent"), False),
                 )
                 self._send_json(200, res)
