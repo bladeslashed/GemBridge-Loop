@@ -35,11 +35,24 @@ DEFAULT_STALL_SEC = 180
 
 
 def _utc_now() -> str:
-    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+    return datetime.now().astimezone().isoformat(timespec="seconds")
 
 
 def _utc_after(seconds: int) -> str:
-    return (datetime.now(timezone.utc) + timedelta(seconds=max(0, int(seconds)))).isoformat(timespec="seconds")
+    return (datetime.now().astimezone() + timedelta(seconds=max(0, int(seconds)))).isoformat(timespec="seconds")
+
+
+def _to_local_iso(iso_ts: str | None) -> str:
+    raw = (iso_ts or "").strip()
+    if not raw:
+        return ""
+    try:
+        dt = datetime.fromisoformat(raw)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.astimezone().isoformat(timespec="seconds")
+    except Exception:
+        return raw
 
 
 def _parse_iso(iso_ts: str | None) -> datetime | None:
@@ -239,8 +252,8 @@ class SwarmStore:
             "last_read_post_id": int(row["last_read_post_id"] or 0),
             "unread_hint": max(0, int(max_post_id) - int(row["last_read_post_id"] or 0)),
             "locked_until": locked_until,
-            "created_at": row["created_at"],
-            "updated_at": row["updated_at"],
+            "created_at": _to_local_iso(row["created_at"]),
+            "updated_at": _to_local_iso(row["updated_at"]),
         }
 
     @staticmethod
@@ -252,7 +265,7 @@ class SwarmStore:
             "mentions": json.loads(row["mentions_json"] or "[]"),
             "kind": row["kind"],
             "body": row["body"],
-            "created_at": row["created_at"],
+            "created_at": _to_local_iso(row["created_at"]),
         }
 
     @staticmethod
@@ -260,8 +273,8 @@ class SwarmStore:
         if swarm_id and swarm_id.strip():
             return conn.execute("SELECT * FROM swarms WHERE id = ?", (swarm_id.strip(),)).fetchone()
         if active_only:
-            return conn.execute("SELECT * FROM swarms WHERE status = 'ACTIVE' ORDER BY updated_at DESC LIMIT 1").fetchone()
-        return conn.execute("SELECT * FROM swarms ORDER BY updated_at DESC LIMIT 1").fetchone()
+            return conn.execute("SELECT * FROM swarms WHERE status = 'ACTIVE' ORDER BY datetime(updated_at) DESC LIMIT 1").fetchone()
+        return conn.execute("SELECT * FROM swarms ORDER BY datetime(updated_at) DESC LIMIT 1").fetchone()
 
     def create_swarm(
         self,
@@ -716,7 +729,7 @@ class SwarmStore:
                 mrow = conn.execute("SELECT * FROM swarm_members WHERE id = ?", (mrow["id"],)).fetchone()
 
             roster_rows = conn.execute(
-                "SELECT * FROM swarm_members WHERE swarm_id = ? ORDER BY created_at ASC",
+                "SELECT * FROM swarm_members WHERE swarm_id = ? ORDER BY datetime(created_at) ASC",
                 (sid,),
             ).fetchall()
 
@@ -1041,7 +1054,7 @@ class SwarmStore:
                 return {"ok": True, "status": "IDLE", "swarm": None, "members": [], "posts": [], "edges": []}
             sid = srow["id"]
             member_rows = conn.execute(
-                "SELECT * FROM swarm_members WHERE swarm_id = ? ORDER BY created_at ASC",
+                "SELECT * FROM swarm_members WHERE swarm_id = ? ORDER BY datetime(created_at) ASC",
                 (sid,),
             ).fetchall()
             post_rows = conn.execute(
@@ -1075,8 +1088,8 @@ class SwarmStore:
                 "status": srow["status"],
                 "stop_reason": srow["stop_reason"],
                 "account_slots": json.loads(srow["account_slots_json"] or '["u/0"]'),
-                "created_at": srow["created_at"],
-                "updated_at": srow["updated_at"],
+                "created_at": _to_local_iso(srow["created_at"]),
+                "updated_at": _to_local_iso(srow["updated_at"]),
             },
             "members": members,
             "posts": posts,
@@ -1140,12 +1153,12 @@ class SwarmStore:
         with self._connect() as conn:
             if status and status.strip().upper() in ("ACTIVE", "DONE", "STOPPED"):
                 rows = conn.execute(
-                    "SELECT * FROM swarms WHERE status = ? ORDER BY updated_at DESC LIMIT ?",
+                    "SELECT * FROM swarms WHERE status = ? ORDER BY datetime(updated_at) DESC LIMIT ?",
                     (status.strip().upper(), lim),
                 ).fetchall()
             else:
                 rows = conn.execute(
-                    "SELECT * FROM swarms ORDER BY updated_at DESC LIMIT ?",
+                    "SELECT * FROM swarms ORDER BY datetime(updated_at) DESC LIMIT ?",
                     (lim,),
                 ).fetchall()
             out: list[dict[str, Any]] = []

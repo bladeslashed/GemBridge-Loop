@@ -29,11 +29,24 @@ MAX_HISTORY_RETURNED = 8
 
 
 def _utc_now() -> str:
-    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+    return datetime.now().astimezone().isoformat(timespec="seconds")
 
 
 def _utc_after(seconds: int) -> str:
-    return (datetime.now(timezone.utc) + timedelta(seconds=max(0, int(seconds)))).isoformat(timespec="seconds")
+    return (datetime.now().astimezone() + timedelta(seconds=max(0, int(seconds)))).isoformat(timespec="seconds")
+
+
+def _to_local_iso(iso_ts: str | None) -> str:
+    raw = (iso_ts or "").strip()
+    if not raw:
+        return ""
+    try:
+        dt = datetime.fromisoformat(raw)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.astimezone().isoformat(timespec="seconds")
+    except Exception:
+        return raw
 
 
 def _is_future(iso_ts: str | None) -> bool:
@@ -211,11 +224,11 @@ class LoopStore:
             "last_verify_exit_code": row["last_verify_exit_code"],
             "last_verify_output": row["last_verify_output"],
             "stop_reason": row["stop_reason"],
-            "locked_until": row["locked_until"] if "locked_until" in row.keys() else "",
-            "sleep_until": row["sleep_until"] if "sleep_until" in row.keys() else "",
+            "locked_until": _to_local_iso(row["locked_until"]) if "locked_until" in row.keys() else "",
+            "sleep_until": _to_local_iso(row["sleep_until"]) if "sleep_until" in row.keys() else "",
             "continue_prompt": row["continue_prompt"] if "continue_prompt" in row.keys() else "",
-            "created_at": row["created_at"],
-            "updated_at": row["updated_at"],
+            "created_at": _to_local_iso(row["created_at"]),
+            "updated_at": _to_local_iso(row["updated_at"]),
         }
         if history is not None:
             data["recent_history"] = history
@@ -551,7 +564,7 @@ class LoopStore:
         with self._connect() as conn:
             row = self._resolve_loop_row(conn, loop_id, active_only=(loop_id is None))
             active_rows = conn.execute(
-                "SELECT id, mode, title, iteration, max_iterations, updated_at FROM loops WHERE status = 'ACTIVE' ORDER BY updated_at DESC"
+                "SELECT id, mode, title, iteration, max_iterations, updated_at FROM loops WHERE status = 'ACTIVE' ORDER BY datetime(updated_at) DESC"
             ).fetchall()
             active_list = [dict(r) for r in active_rows]
 
@@ -572,7 +585,7 @@ class LoopStore:
             data["active_loops"] = active_list
 
             if row["status"] == "ACTIVE":
-                sleep_until = row["sleep_until"] if "sleep_until" in row.keys() else ""
+                sleep_until = _to_local_iso(row["sleep_until"]) if "sleep_until" in row.keys() else ""
                 locked_until = row["locked_until"] if "locked_until" in row.keys() else ""
                 if _is_future(sleep_until):
                     data["status"] = "SLEEPING"
@@ -601,8 +614,8 @@ class LoopStore:
                         SET locked_until = ?, sleep_until = ''
                         WHERE id = ?
                           AND status = 'ACTIVE'
-                          AND (locked_until = '' OR locked_until <= ?)
-                          AND (sleep_until = '' OR sleep_until <= ?)
+                          AND (locked_until = '' OR datetime(locked_until) <= datetime(?))
+                          AND (sleep_until = '' OR datetime(sleep_until) <= datetime(?))
                         """,
                         (new_lock, row["id"], now_ts, now_ts),
                     )
@@ -610,10 +623,10 @@ class LoopStore:
                         fresh = conn.execute("SELECT locked_until, sleep_until FROM loops WHERE id = ?", (row["id"],)).fetchone()
                         if fresh and _is_future(fresh["sleep_until"]):
                             data["status"] = "SLEEPING"
-                            data["sleep_until"] = fresh["sleep_until"]
+                            data["sleep_until"] = _to_local_iso(fresh["sleep_until"])
                             data["loop_status"] = "ACTIVE"
                             data["directive"] = (
-                                f"Loop '{row['id']}' is sleeping until {fresh['sleep_until']}. "
+                                f"Loop '{row['id']}' is sleeping until {_to_local_iso(fresh['sleep_until'])}. "
                                 "Do nothing and end your turn cleanly."
                             )
                             return data
@@ -734,12 +747,12 @@ class LoopStore:
         with self._connect() as conn:
             if status and status.strip().upper() in ("ACTIVE", "DONE", "STOPPED", "MAX_ITERATIONS"):
                 rows = conn.execute(
-                    "SELECT * FROM loops WHERE status = ? ORDER BY updated_at DESC LIMIT ?",
+                    "SELECT * FROM loops WHERE status = ? ORDER BY datetime(updated_at) DESC LIMIT ?",
                     (status.strip().upper(), lim),
                 ).fetchall()
             else:
                 rows = conn.execute(
-                    "SELECT * FROM loops ORDER BY updated_at DESC LIMIT ?",
+                    "SELECT * FROM loops ORDER BY datetime(updated_at) DESC LIMIT ?",
                     (lim,),
                 ).fetchall()
         return {
@@ -758,8 +771,8 @@ class LoopStore:
             ).fetchone()
         if active_only:
             return conn.execute(
-                "SELECT * FROM loops WHERE status = 'ACTIVE' ORDER BY updated_at DESC LIMIT 1"
+                "SELECT * FROM loops WHERE status = 'ACTIVE' ORDER BY datetime(updated_at) DESC LIMIT 1"
             ).fetchone()
         return conn.execute(
-            "SELECT * FROM loops ORDER BY updated_at DESC LIMIT 1"
+            "SELECT * FROM loops ORDER BY datetime(updated_at) DESC LIMIT 1"
         ).fetchone()

@@ -2,15 +2,8 @@
 
 use eframe::egui;
 use rusqlite::{Connection, OpenFlags};
-use serde::Deserialize;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum SourceKind {
-    GemBridgeSqlite,
-    GeminiMcpCloud,
-}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum DetailTab {
@@ -58,18 +51,8 @@ struct HistoryRow {
     created_at: String,
 }
 
-#[derive(Deserialize)]
-struct GeminiMcpConfig {
-    #[serde(rename = "mcpUrl")]
-    mcp_url: Option<String>,
-    #[serde(rename = "gatewayToken")]
-    gateway_token: Option<String>,
-}
-
 struct LoopViewerApp {
-    source: SourceKind,
     db_path: String,
-    mcp_config_path: String,
     loops: Vec<LoopRecord>,
     selected_id: Option<String>,
     history: Vec<HistoryRow>,
@@ -90,11 +73,8 @@ struct LoopViewerApp {
 impl Default for LoopViewerApp {
     fn default() -> Self {
         let default_db = find_default_db_path();
-        let default_cfg = find_default_mcp_config_path();
         let mut app = Self {
-            source: SourceKind::GemBridgeSqlite,
             db_path: default_db.to_string_lossy().to_string(),
-            mcp_config_path: default_cfg.to_string_lossy().to_string(),
             loops: Vec::new(),
             selected_id: None,
             history: Vec::new(),
@@ -104,7 +84,7 @@ impl Default for LoopViewerApp {
             status_msg: String::new(),
             auto_refresh: false,
             last_refresh: Instant::now(),
-            sql_input: "SELECT id, title, status, iteration, max_iterations, sleep_until, updated_at\nFROM loops\nORDER BY updated_at DESC\nLIMIT 25;".to_string(),
+            sql_input: "SELECT id, title, status, iteration, max_iterations, sleep_until, updated_at\nFROM loops\nORDER BY datetime(updated_at) DESC\nLIMIT 25;".to_string(),
             sql_columns: Vec::new(),
             sql_rows: Vec::new(),
             sql_error: String::new(),
@@ -138,11 +118,43 @@ fn find_default_db_path() -> PathBuf {
     PathBuf::from("loops.db")
 }
 
-fn find_default_mcp_config_path() -> PathBuf {
-    if let Ok(profile) = std::env::var("USERPROFILE").or_else(|_| std::env::var("HOME")) {
-        return PathBuf::from(profile).join(".gemini-mcp").join("config.json");
+fn local_tz_offset(conn: &Connection) -> String {
+    let diff: i64 = conn
+        .query_row(
+            "SELECT CAST(strftime('%s', 'now', 'localtime') AS INTEGER) - CAST(strftime('%s', 'now') AS INTEGER)",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap_or(0);
+    let sign = if diff >= 0 { '+' } else { '-' };
+    let abs = diff.unsigned_abs();
+    let hours = abs / 3600;
+    let mins = (abs % 3600) / 60;
+    format!("{sign}{hours:02}:{mins:02}")
+}
+
+fn local_now_iso(conn: &Connection) -> String {
+    let offset = local_tz_offset(conn);
+    let base: String = conn
+        .query_row(
+            "SELECT strftime('%Y-%m-%dT%H:%M:%S', 'now', 'localtime')",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap_or_default();
+    if base.is_empty() {
+        base
+    } else {
+        format!("{base}{offset}")
     }
-    PathBuf::from(".gemini-mcp").join("config.json")
+}
+
+fn format_local_display(val: String, tz_offset: &str) -> String {
+    let trimmed = val.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    format!("{trimmed} ({tz_offset})")
 }
 
 fn parse_criteria(raw: &str) -> Vec<CriterionItem> {
@@ -179,17 +191,19 @@ fn load_sqlite_loops(db_path: &str) -> Result<Vec<LoopRecord>, String> {
     )
     .map_err(|e| format!("Failed to open SQLite DB: {e}"))?;
     let _ = conn.busy_timeout(Duration::from_secs(5));
+    let tz_offset = local_tz_offset(&conn);
 
     let mut stmt = conn
         .prepare(
             "SELECT id, mode, title, goal, instructions, criteria_json, verify_cmd, cwd,
                     status, iteration, max_iterations, last_summary, next_step, scratchpad,
                     stop_reason,
-                    COALESCE(locked_until, ''),
-                    COALESCE(sleep_until, ''),
-                    created_at, updated_at
+                    CASE WHEN COALESCE(locked_until, '') = '' THEN '' ELSE COALESCE(strftime('%Y-%m-%d %H:%M:%S', locked_until, 'localtime'), locked_until) END,
+                    CASE WHEN COALESCE(sleep_until, '') = '' THEN '' ELSE COALESCE(strftime('%Y-%m-%d %H:%M:%S', sleep_until, 'localtime'), sleep_until) END,
+                    CASE WHEN COALESCE(created_at, '') = '' THEN '' ELSE COALESCE(strftime('%Y-%m-%d %H:%M:%S', created_at, 'localtime'), created_at) END,
+                    CASE WHEN COALESCE(updated_at, '') = '' THEN '' ELSE COALESCE(strftime('%Y-%m-%d %H:%M:%S', updated_at, 'localtime'), updated_at) END
              FROM loops
-             ORDER BY updated_at DESC
+             ORDER BY datetime(updated_at) DESC
              LIMIT 100",
         )
         .map_err(|e| format!("Query failed: {e}"))?;
@@ -213,10 +227,10 @@ fn load_sqlite_loops(db_path: &str) -> Result<Vec<LoopRecord>, String> {
                 next_step: row.get(12)?,
                 scratchpad: row.get(13)?,
                 stop_reason: row.get(14)?,
-                locked_until: row.get(15)?,
-                sleep_until: row.get(16)?,
-                created_at: row.get(17)?,
-                updated_at: row.get(18)?,
+                locked_until: format_local_display(row.get(15)?, &tz_offset),
+                sleep_until: format_local_display(row.get(16)?, &tz_offset),
+                created_at: format_local_display(row.get(17)?, &tz_offset),
+                updated_at: format_local_display(row.get(18)?, &tz_offset),
             })
         })
         .map_err(|e| format!("Row read failed: {e}"))?;
@@ -235,10 +249,12 @@ fn load_sqlite_history(db_path: &str, loop_id: &str) -> Result<Vec<HistoryRow>, 
     )
     .map_err(|e| format!("Failed to open SQLite DB: {e}"))?;
     let _ = conn.busy_timeout(Duration::from_secs(5));
+    let tz_offset = local_tz_offset(&conn);
 
     let mut stmt = conn
         .prepare(
-            "SELECT iteration, summary, next_step, verify_exit_code, verify_output, created_at
+            "SELECT iteration, summary, next_step, verify_exit_code, verify_output,
+                    CASE WHEN COALESCE(created_at, '') = '' THEN '' ELSE COALESCE(strftime('%Y-%m-%d %H:%M:%S', created_at, 'localtime'), created_at) END
              FROM loop_history
              WHERE loop_id = ?1
              ORDER BY id DESC
@@ -254,7 +270,7 @@ fn load_sqlite_history(db_path: &str, loop_id: &str) -> Result<Vec<HistoryRow>, 
                 next_step: row.get(2)?,
                 verify_exit_code: row.get(3)?,
                 verify_output: row.get(4)?,
-                created_at: row.get(5)?,
+                created_at: format_local_display(row.get(5)?, &tz_offset),
             })
         })
         .map_err(|e| format!("History read failed: {e}"))?;
@@ -277,27 +293,23 @@ fn run_readonly_sql(db_path: &str, sql: &str) -> Result<(Vec<String>, Vec<Vec<St
     let mut stmt = conn.prepare(sql).map_err(|e| format!("SQL error: {e}"))?;
     let col_count = stmt.column_count();
     let cols: Vec<String> = (0..col_count)
-        .map(|i| stmt.column_name(i).unwrap_or("?").to_string())
+        .map(|i| stmt.column_name(i).unwrap_or("").to_string())
         .collect();
 
-    let mut rows_out = Vec::new();
-    let mut rows = stmt.query([]).map_err(|e| format!("Query error: {e}"))?;
+    let mut rows_out: Vec<Vec<String>> = Vec::new();
+    let mut rows = stmt.query([]).map_err(|e| format!("Execute error: {e}"))?;
     while let Some(row) = rows.next().map_err(|e| format!("Row error: {e}"))? {
         let mut vals = Vec::with_capacity(col_count);
         for i in 0..col_count {
-            let val_ref = row
-                .get_ref(i)
-                .map_err(|e| format!("Cell error at col {i}: {e}"))?;
-            let text = match val_ref {
+            let v = row.get_ref(i).map_err(|e| format!("Col error: {e}"))?;
+            let s = match v {
                 rusqlite::types::ValueRef::Null => "NULL".to_string(),
-                rusqlite::types::ValueRef::Integer(v) => v.to_string(),
-                rusqlite::types::ValueRef::Real(v) => v.to_string(),
-                rusqlite::types::ValueRef::Text(bytes) => {
-                    String::from_utf8_lossy(bytes).to_string()
-                }
+                rusqlite::types::ValueRef::Integer(n) => n.to_string(),
+                rusqlite::types::ValueRef::Real(f) => f.to_string(),
+                rusqlite::types::ValueRef::Text(b) => String::from_utf8_lossy(b).to_string(),
                 rusqlite::types::ValueRef::Blob(b) => format!("<blob {} bytes>", b.len()),
             };
-            vals.push(text);
+            vals.push(s);
         }
         rows_out.push(vals);
         if rows_out.len() >= 200 {
@@ -310,10 +322,11 @@ fn run_readonly_sql(db_path: &str, sql: &str) -> Result<(Vec<String>, Vec<Vec<St
 fn sqlite_wake_loop(db_path: &str, loop_id: &str) -> Result<(), String> {
     let conn = Connection::open(db_path).map_err(|e| format!("Open DB failed: {e}"))?;
     let _ = conn.busy_timeout(Duration::from_secs(5));
+    let now_iso = local_now_iso(&conn);
     let changed = conn
         .execute(
-            "UPDATE loops SET sleep_until = '', locked_until = '', updated_at = strftime('%Y-%m-%dT%H:%M:%S+00:00', 'now') WHERE id = ?1",
-            [loop_id],
+            "UPDATE loops SET sleep_until = '', locked_until = '', updated_at = ?1 WHERE id = ?2",
+            rusqlite::params![now_iso, loop_id],
         )
         .map_err(|e| format!("Update failed: {e}"))?;
     if changed == 0 {
@@ -325,10 +338,11 @@ fn sqlite_wake_loop(db_path: &str, loop_id: &str) -> Result<(), String> {
 fn sqlite_stop_loop(db_path: &str, loop_id: &str) -> Result<(), String> {
     let conn = Connection::open(db_path).map_err(|e| format!("Open DB failed: {e}"))?;
     let _ = conn.busy_timeout(Duration::from_secs(5));
+    let now_iso = local_now_iso(&conn);
     let changed = conn
         .execute(
-            "UPDATE loops SET status = 'STOPPED', stop_reason = 'Stopped from Loop Viewer', sleep_until = '', locked_until = '', updated_at = strftime('%Y-%m-%dT%H:%M:%S+00:00', 'now') WHERE id = ?1",
-            [loop_id],
+            "UPDATE loops SET status = 'STOPPED', stop_reason = 'Stopped from Loop Viewer', sleep_until = '', locked_until = '', updated_at = ?1 WHERE id = ?2",
+            rusqlite::params![now_iso, loop_id],
         )
         .map_err(|e| format!("Stop failed: {e}"))?;
     if changed == 0 {
@@ -337,195 +351,10 @@ fn sqlite_stop_loop(db_path: &str, loop_id: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn read_mcp_config(path: &str) -> Result<(String, String), String> {
-    let raw = std::fs::read_to_string(path).map_err(|e| format!("Cannot read config: {e}"))?;
-    let cfg: GeminiMcpConfig =
-        serde_json::from_str(&raw).map_err(|e| format!("Invalid config JSON: {e}"))?;
-    let url = cfg.mcp_url.unwrap_or_default().trim().to_string();
-    let tok = cfg.gateway_token.unwrap_or_default().trim().to_string();
-    if url.is_empty() || tok.is_empty() {
-        return Err("Config missing mcpUrl or gatewayToken".to_string());
-    }
-    Ok((url, tok))
-}
-
-fn call_mcp_cloud(
-    cfg_path: &str,
-    tool_name: &str,
-    args: serde_json::Value,
-) -> Result<serde_json::Value, String> {
-    let (url, tok) = read_mcp_config(cfg_path)?;
-    let body = serde_json::json!({
-        "jsonrpc": "2.0",
-        "id": 1,
-        "method": "tools/call",
-        "params": {
-            "name": tool_name,
-            "arguments": args
-        }
-    });
-    let resp = ureq::post(&url)
-        .set("Content-Type", "application/json")
-        .set("Accept", "application/json, text/event-stream")
-        .set("Authorization", &format!("Bearer {tok}"))
-        .set("User-Agent", "curl/8.0")
-        .timeout(Duration::from_secs(15))
-        .send_json(body)
-        .map_err(|e| format!("HTTP request failed: {e}"))?;
-
-    let raw_body = resp
-        .into_string()
-        .map_err(|e| format!("Response read failed: {e}"))?;
-    let trimmed = raw_body.trim();
-    let json_slice = if trimmed.starts_with('{') {
-        trimmed
-    } else {
-        trimmed
-            .lines()
-            .filter_map(|line| line.strip_prefix("data:").map(str::trim))
-            .filter(|data| !data.is_empty() && *data != "[DONE]")
-            .last()
-            .unwrap_or(trimmed)
-    };
-    let rpc: serde_json::Value = serde_json::from_str(json_slice)
-        .map_err(|e| format!("JSON decode failed: {e}"))?;
-    if let Some(err) = rpc.get("error") {
-        return Err(format!("MCP error: {err}"));
-    }
-    let text = rpc
-        .pointer("/result/content/0/text")
-        .and_then(|v| v.as_str())
-        .unwrap_or("{}");
-    serde_json::from_str(text).map_err(|e| format!("Payload parse failed: {e}"))
-}
-
-fn load_cloud_loops(cfg_path: &str) -> Result<Vec<LoopRecord>, String> {
-    let payload = call_mcp_cloud(cfg_path, "loop_list", serde_json::json!({ "limit": 50 }))?;
-    let arr = payload
-        .get("loops")
-        .and_then(|v| v.as_array())
-        .cloned()
-        .unwrap_or_default();
-
-    let mut out = Vec::new();
-    for item in arr {
-        let criteria = item
-            .get("criteria")
-            .and_then(|v| v.as_array())
-            .map(|a| {
-                a.iter()
-                    .map(|c| CriterionItem {
-                        text: c
-                            .get("text")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("")
-                            .to_string(),
-                        done: c.get("done").and_then(|v| v.as_bool()).unwrap_or(false),
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
-
-        out.push(LoopRecord {
-            id: item
-                .get("loop_id")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string(),
-            mode: item
-                .get("mode")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string(),
-            title: item
-                .get("title")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string(),
-            goal: item
-                .get("goal")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string(),
-            instructions: item
-                .get("instructions")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string(),
-            status: item
-                .get("status")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string(),
-            iteration: item.get("iteration").and_then(|v| v.as_i64()).unwrap_or(0),
-            max_iterations: item
-                .get("max_iterations")
-                .and_then(|v| v.as_i64())
-                .unwrap_or(0),
-            cwd: item
-                .get("cwd")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string(),
-            verify_cmd: item
-                .get("verify_cmd")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string(),
-            criteria,
-            last_summary: item
-                .get("last_summary")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string(),
-            next_step: item
-                .get("next_step")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string(),
-            scratchpad: item
-                .get("scratchpad")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string(),
-            stop_reason: item
-                .get("stop_reason")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string(),
-            locked_until: item
-                .get("locked_until")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string(),
-            sleep_until: item
-                .get("sleep_until")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string(),
-            created_at: item
-                .get("created_at")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string(),
-            updated_at: item
-                .get("updated_at")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string(),
-        });
-    }
-    Ok(out)
-}
-
 impl LoopViewerApp {
     fn refresh(&mut self) {
         self.last_refresh = Instant::now();
-        let res = match self.source {
-            SourceKind::GemBridgeSqlite => load_sqlite_loops(&self.db_path),
-            SourceKind::GeminiMcpCloud => load_cloud_loops(&self.mcp_config_path),
-        };
-        match res {
+        match load_sqlite_loops(&self.db_path) {
             Ok(list) => {
                 self.status_msg = format!("Loaded {} loop(s).", list.len());
                 self.loops = list;
@@ -548,9 +377,6 @@ impl LoopViewerApp {
 
     fn refresh_history(&mut self) {
         self.history.clear();
-        if self.source != SourceKind::GemBridgeSqlite {
-            return;
-        }
         if let Some(ref sid) = self.selected_id {
             if let Ok(rows) = load_sqlite_history(&self.db_path, sid) {
                 self.history = rows;
@@ -598,32 +424,6 @@ impl eframe::App for LoopViewerApp {
             ui.horizontal(|ui| {
                 ui.heading("Loop DB Viewer");
                 ui.separator();
-                if ui
-                    .selectable_label(
-                        self.source == SourceKind::GemBridgeSqlite,
-                        "GemBridge (SQLite)",
-                    )
-                    .clicked()
-                {
-                    self.source = SourceKind::GemBridgeSqlite;
-                    self.selected_id = None;
-                    self.refresh();
-                }
-                if ui
-                    .selectable_label(
-                        self.source == SourceKind::GeminiMcpCloud,
-                        "Gemini Agent MCP (Cloud)",
-                    )
-                    .clicked()
-                {
-                    self.source = SourceKind::GeminiMcpCloud;
-                    self.selected_id = None;
-                    if self.detail_tab != DetailTab::Overview {
-                        self.detail_tab = DetailTab::Overview;
-                    }
-                    self.refresh();
-                }
-                ui.separator();
                 if ui.button("Refresh").clicked() {
                     self.refresh();
                 }
@@ -633,33 +433,16 @@ impl eframe::App for LoopViewerApp {
                 });
             });
             ui.horizontal(|ui| {
-                match self.source {
-                    SourceKind::GemBridgeSqlite => {
-                        ui.label("DB Path:");
-                        let resp = ui.add(
-                            egui::TextEdit::singleline(&mut self.db_path)
-                                .desired_width(ui.available_width() - 70.0),
-                        );
-                        if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                            self.refresh();
-                        }
-                        if ui.button("Load").clicked() {
-                            self.refresh();
-                        }
-                    }
-                    SourceKind::GeminiMcpCloud => {
-                        ui.label("Config:");
-                        let resp = ui.add(
-                            egui::TextEdit::singleline(&mut self.mcp_config_path)
-                                .desired_width(ui.available_width() - 70.0),
-                        );
-                        if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                            self.refresh();
-                        }
-                        if ui.button("Fetch").clicked() {
-                            self.refresh();
-                        }
-                    }
+                ui.label("DB Path:");
+                let resp = ui.add(
+                    egui::TextEdit::singleline(&mut self.db_path)
+                        .desired_width(ui.available_width() - 70.0),
+                );
+                if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                    self.refresh();
+                }
+                if ui.button("Load").clicked() {
+                    self.refresh();
                 }
             });
             ui.add_space(4.0);
@@ -753,14 +536,12 @@ impl eframe::App for LoopViewerApp {
         egui::CentralPanel::default().show(ctx, |ui| {
             ui.horizontal(|ui| {
                 ui.selectable_value(&mut self.detail_tab, DetailTab::Overview, "Overview");
-                if self.source == SourceKind::GemBridgeSqlite {
-                    ui.selectable_value(
-                        &mut self.detail_tab,
-                        DetailTab::History,
-                        format!("History ({})", self.history.len()),
-                    );
-                    ui.selectable_value(&mut self.detail_tab, DetailTab::SqlQuery, "SQL Query");
-                }
+                ui.selectable_value(
+                    &mut self.detail_tab,
+                    DetailTab::History,
+                    format!("History ({})", self.history.len()),
+                );
+                ui.selectable_value(&mut self.detail_tab, DetailTab::SqlQuery, "SQL Query");
             });
             ui.separator();
 
@@ -778,7 +559,7 @@ impl eframe::App for LoopViewerApp {
                             self.execute_sql();
                         }
                         if ui.button("Preset: Active Loops").clicked() {
-                            self.sql_input = "SELECT id, title, status, iteration, sleep_until, locked_until, updated_at\nFROM loops\nWHERE status = 'ACTIVE'\nORDER BY updated_at DESC;".to_string();
+                            self.sql_input = "SELECT id, title, status, iteration, sleep_until, locked_until, updated_at\nFROM loops\nWHERE status = 'ACTIVE'\nORDER BY datetime(updated_at) DESC;".to_string();
                             self.execute_sql();
                         }
                         if ui.button("Preset: Recent History").clicked() {
@@ -869,8 +650,7 @@ impl eframe::App for LoopViewerApp {
                                 if ui.button("Stop This Loop").clicked() {
                                     action_stop = true;
                                 }
-                                if self.source == SourceKind::GemBridgeSqlite
-                                    && (!lp.sleep_until.is_empty() || !lp.locked_until.is_empty())
+                                if (!lp.sleep_until.is_empty() || !lp.locked_until.is_empty())
                                     && ui.button("Clear Sleep/Lease").clicked()
                                 {
                                     action_wake = true;
@@ -970,19 +750,7 @@ impl eframe::App for LoopViewerApp {
                         }
                     }
                     if action_stop {
-                        let res = match self.source {
-                            SourceKind::GemBridgeSqlite => sqlite_stop_loop(&self.db_path, &lp.id),
-                            SourceKind::GeminiMcpCloud => call_mcp_cloud(
-                                &self.mcp_config_path,
-                                "loop_stop",
-                                serde_json::json!({
-                                    "loop_id": lp.id,
-                                    "reason": "Stopped from Loop Viewer"
-                                }),
-                            )
-                            .map(|_| ()),
-                        };
-                        match res {
+                        match sqlite_stop_loop(&self.db_path, &lp.id) {
                             Ok(()) => {
                                 self.status_msg = format!("Stopped {}", lp.id);
                                 self.refresh();
