@@ -268,6 +268,12 @@ TOOLS: list[dict[str, Any]] = [
                     "items": {"type": "string"},
                     "description": "Account URL prefixes for round-robin tab spawning, e.g. ['u/0', 'u/1'].",
                 },
+                "coordinator_kind": {
+                    "type": "string",
+                    "enum": ["web", "antigravity", "external"],
+                    "default": "web",
+                    "description": "Coordinator runtime: 'web' (Gemini Web tab, default), 'antigravity', or 'external'.",
+                },
                 "workers": {
                     "type": "array",
                     "items": {
@@ -313,7 +319,54 @@ TOOLS: list[dict[str, Any]] = [
                 "account_slot": {"type": "string", "description": "Optional Google account slot (e.g. 'u/0', 'u/1', 'u/2', 'u/3'); auto round-robin if omitted."},
                 "open_in_new_window": {"type": "boolean", "default": True, "description": "Open the subagent in a dedicated browser window (default true to prevent background-tab throttling)."},
                 "park_parent": {"type": "boolean", "default": False, "description": "Park parent_handle in WAITING state immediately until the subagent @mentions it."},
+                "coordinator_kind": {
+                    "type": "string",
+                    "enum": ["web", "antigravity", "external"],
+                    "default": "web",
+                    "description": "Optional coordinator runtime ('web' default, 'antigravity', or 'external').",
+                },
             },
+        },
+    },
+    {
+        "name": "swarm_wait",
+        "description": (
+            "Block and poll SQLite cleanly (short read-only connections, no write locks) until "
+            "unread posts mention @<handle> or @all, all handles in wait_for post an update/verdict "
+            "or enter WAITING/KILLED, the swarm becomes DONE/STOPPED, or timeout_sec expires."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "swarm_id": {"type": "string", "description": "Swarm ID (defaults to latest ACTIVE swarm)."},
+                "handle": {"type": "string", "default": "coordinator", "description": "Waiting member handle (default 'coordinator')."},
+                "wait_for": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Optional worker handles to wait for (returns when all post update/verdict or enter WAITING/KILLED).",
+                },
+                "timeout_sec": {
+                    "type": "number",
+                    "default": 300,
+                    "minimum": 0,
+                    "maximum": 3600,
+                    "description": "Maximum seconds to block (0 for immediate non-blocking poll; default 300).",
+                },
+                "poll_interval_sec": {
+                    "type": "number",
+                    "default": 1.5,
+                    "minimum": 0.02,
+                    "maximum": 30,
+                    "description": "Polling interval in seconds (default 1.5).",
+                },
+            },
+        },
+        "annotations": {
+            "title": "Wait for Swarm Updates",
+            "readOnlyHint": True,
+            "destructiveHint": False,
+            "idempotentHint": True,
+            "openWorldHint": False,
         },
     },
     {
@@ -447,6 +500,15 @@ def _bool_arg(args: dict[str, Any], key: str, default: bool) -> bool:
     return bool(val)
 
 
+def _float_arg(args: dict[str, Any], key: str, default: float) -> float:
+    val = args.get(key)
+    if val is None or val == "":
+        return default
+    if isinstance(val, bool):
+        raise ValueError(f"'{key}' must be a number, not boolean")
+    return float(val)
+
+
 def _handle_tool_call(store: LoopStore, swarm_store: SwarmStore, name: str, args: dict[str, Any]) -> dict[str, Any]:
     try:
         if name == "start":
@@ -502,6 +564,7 @@ def _handle_tool_call(store: LoopStore, swarm_store: SwarmStore, name: str, args
                 base_branch=args.get("base_branch") or "",
                 account_slots=args.get("account_slots"),
                 use_worktrees=_bool_arg(args, "use_worktrees", False),
+                coordinator_kind=args.get("coordinator_kind") or "web",
             )
         elif name == "swarm_delegate":
             data = swarm_store.delegate_subagent(
@@ -519,6 +582,15 @@ def _handle_tool_call(store: LoopStore, swarm_store: SwarmStore, name: str, args
                 account_slot=args.get("account_slot") or "",
                 open_in_new_window=_bool_arg(args, "open_in_new_window", True),
                 park_parent=_bool_arg(args, "park_parent", False),
+                coordinator_kind=args.get("coordinator_kind"),
+            )
+        elif name == "swarm_wait":
+            data = swarm_store.wait_for_updates(
+                swarm_id=args.get("swarm_id"),
+                handle=args.get("handle") or "coordinator",
+                wait_for=args.get("wait_for"),
+                timeout_sec=_float_arg(args, "timeout_sec", 300.0),
+                poll_interval_sec=_float_arg(args, "poll_interval_sec", 1.5),
             )
         elif name == "swarm_read":
             data = swarm_store.read_board(

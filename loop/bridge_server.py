@@ -266,6 +266,24 @@ class BridgeHandler(BaseHTTPRequestHandler):
             self._send_json(200, res)
             return
 
+        if route == "/swarm/create":
+            try:
+                res = self.swarm_store.create_swarm(
+                    title=str(body.get("title") or ""),
+                    goal=str(body.get("goal") or ""),
+                    workers=body.get("workers") or [],
+                    repo_root=str(body.get("repo_root") or ""),
+                    base_branch=str(body.get("base_branch") or ""),
+                    account_slots=body.get("account_slots"),
+                    use_worktrees=self._as_bool(body.get("use_worktrees"), False),
+                    coordinator_chat_path=str(body.get("coordinator_chat_path") or ""),
+                    coordinator_kind=str(body.get("coordinator_kind") or "web"),
+                )
+                self._send_json(200, res)
+            except Exception as exc:
+                self._send_json(400, {"ok": False, "error": str(exc)})
+            return
+
         if route == "/swarm/delegate":
             try:
                 res = self.swarm_store.delegate_subagent(
@@ -283,6 +301,29 @@ class BridgeHandler(BaseHTTPRequestHandler):
                     account_slot=str(body.get("account_slot") or ""),
                     open_in_new_window=self._as_bool(body.get("open_in_new_window"), True),
                     park_parent=self._as_bool(body.get("park_parent"), False),
+                    coordinator_kind=body.get("coordinator_kind"),
+                )
+                self._send_json(200, res)
+            except Exception as exc:
+                self._send_json(400, {"ok": False, "error": str(exc)})
+            return
+
+        if route == "/swarm/wait":
+            try:
+                raw_timeout = body.get("timeout_sec")
+                if isinstance(raw_timeout, bool):
+                    raise ValueError("'timeout_sec' must be a number, not boolean")
+                timeout_sec = 300.0 if raw_timeout in (None, "") else float(raw_timeout)
+                raw_interval = body.get("poll_interval_sec")
+                if isinstance(raw_interval, bool):
+                    raise ValueError("'poll_interval_sec' must be a number, not boolean")
+                poll_interval_sec = 1.5 if raw_interval in (None, "") else float(raw_interval)
+                res = self.swarm_store.wait_for_updates(
+                    swarm_id=body.get("swarm_id"),
+                    handle=str(body.get("handle") or "coordinator"),
+                    wait_for=body.get("wait_for"),
+                    timeout_sec=timeout_sec,
+                    poll_interval_sec=poll_interval_sec,
                 )
                 self._send_json(200, res)
             except Exception as exc:
