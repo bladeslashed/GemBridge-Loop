@@ -23,6 +23,7 @@ import re
 import secrets
 import sqlite3
 import subprocess
+import time
 from typing import Any
 
 from loop_store import resolve_db_path
@@ -31,7 +32,17 @@ _HANDLE_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
 _MENTION_RE = re.compile(r"(?<![A-Za-z0-9_])@([A-Za-z0-9][A-Za-z0-9_-]{0,31})")
 VALID_ROLES = frozenset({"coordinator", "worker", "verifier", "monitor"})
 VALID_KINDS = frozenset({"brief", "update", "question", "review", "verdict", "system"})
+VALID_COORDINATOR_KINDS = frozenset({"web", "antigravity", "external"})
 DEFAULT_STALL_SEC = 180
+
+
+def _normalize_coordinator_kind(raw: str | None) -> str:
+    val = (raw or "web").strip().lower()
+    if val not in VALID_COORDINATOR_KINDS:
+        raise ValueError(
+            f"Invalid coordinator_kind: {raw!r} (expected one of: web, antigravity, external)"
+        )
+    return val
 
 
 def _utc_now() -> str:
@@ -159,6 +170,19 @@ class SwarmStore:
         finally:
             conn.close()
 
+    @contextmanager
+    def _connect_readonly(self):
+        """Short read-only SQLite connection (no write transaction or WAL pragma lock)."""
+        uri = f"{self.db_path.resolve().as_uri()}?mode=ro"
+        conn = sqlite3.connect(uri, uri=True, timeout=5.0)
+        conn.row_factory = sqlite3.Row
+        try:
+            conn.execute("PRAGMA busy_timeout=5000;")
+            conn.execute("PRAGMA query_only=ON;")
+            yield conn
+        finally:
+            conn.close()
+
     def _init_db(self) -> None:
         with self._connect() as conn:
             conn.executescript(
@@ -172,6 +196,7 @@ class SwarmStore:
                     status TEXT NOT NULL CHECK(status IN ('ACTIVE', 'DONE', 'STOPPED')),
                     stop_reason TEXT NOT NULL DEFAULT '',
                     account_slots_json TEXT NOT NULL DEFAULT '["u/0"]',
+                    coordinator_kind TEXT NOT NULL DEFAULT 'web',
                     stall_notified_at TEXT NOT NULL DEFAULT '',
                     created_at TEXT NOT NULL,
                     updated_at TEXT NOT NULL
@@ -219,6 +244,13 @@ class SwarmStore:
                 """
             )
             for col_def in (
+                "coordinator_kind TEXT NOT NULL DEFAULT 'web'",
+            ):
+                try:
+                    conn.execute(f"ALTER TABLE swarms ADD COLUMN {col_def}")
+                except sqlite3.OperationalError:
+                    pass
+            for col_def in (
                 "parent_handle TEXT NOT NULL DEFAULT ''",
                 "open_in_new_window INTEGER NOT NULL DEFAULT 1",
             ):
@@ -226,6 +258,24 @@ class SwarmStore:
                     conn.execute(f"ALTER TABLE swarm_members ADD COLUMN {col_def}")
                 except sqlite3.OperationalError:
                     pass
+
+    @staticmethod
+    def _swarm_to_dict(row: sqlite3.Row) -> dict[str, Any]:
+        keys = row.keys()
+        coord_kind = (row["coordinator_kind"] if "coordinator_kind" in keys and row["coordinator_kind"] else "web")
+        return {
+            "swarm_id": row["id"],
+            "title": row["title"],
+            "goal": row["goal"],
+            "repo_root": row["repo_root"],
+            "base_branch": row["base_branch"],
+            "status": row["status"],
+            "stop_reason": row["stop_reason"],
+            "account_slots": json.loads(row["account_slots_json"] or '["u/0"]'),
+            "coordinator_kind": coord_kind,
+            "created_at": _to_local_iso(row["created_at"]),
+            "updated_at": _to_local_iso(row["updated_at"]),
+        }
 
     @staticmethod
     def _member_to_dict(row: sqlite3.Row, max_post_id: int = 0) -> dict[str, Any]:
@@ -287,12 +337,14 @@ class SwarmStore:
         account_slots: list[str] | None = None,
         use_worktrees: bool = False,
         coordinator_chat_path: str = "",
+        coordinator_kind: str = "web",
     ) -> dict[str, Any]:
         goal_clean = (goal or "").strip()
         if not goal_clean:
             raise ValueError("goal is required to create a swarm")
         if not workers or not isinstance(workers, list):
             raise ValueError("workers must be a non-empty list of worker specs")
+        coord_kind = _normalize_coordinator_kind(coordinator_kind)
 
         slots = [s.strip().strip("/") for s in (account_slots or ["u/0"]) if str(s).strip()]
         if not slots:
@@ -355,10 +407,10 @@ class SwarmStore:
                 """
                 INSERT INTO swarms (
                     id, title, goal, repo_root, base_branch, status, stop_reason,
-                    account_slots_json, stall_notified_at, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, 'ACTIVE', '', ?, '', ?, ?)
+                    account_slots_json, coordinator_kind, stall_notified_at, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, 'ACTIVE', '', ?, ?, '', ?, ?)
                 """,
-                (swarm_id, title_clean, goal_clean, repo_clean, base_clean, json.dumps(slots), now, now),
+                (swarm_id, title_clean, goal_clean, repo_clean, base_clean, json.dumps(slots), coord_kind, now, now),
             )
             # Register @coordinator
             conn.execute(
@@ -438,10 +490,14 @@ class SwarmStore:
                 )
 
         state = self.get_swarm_state(swarm_id=swarm_id)
+        if coord_kind == "web":
+            wait_hint = "Call swarm_park(handle='coordinator') to wait at zero token cost until a worker mentions @coordinator."
+        else:
+            wait_hint = f"Call swarm_wait(swarm_id='{swarm_id}', handle='coordinator') to block until workers report back."
         state["directive"] = (
-            f"Swarm '{swarm_id}' created with {len(prepared_workers)} worker(s). "
+            f"Swarm '{swarm_id}' created with {len(prepared_workers)} worker(s) (coordinator_kind={coord_kind}). "
             "The Chrome extension will auto-spawn a Gemini tab for each SPAWNING worker and deliver its brief. "
-            "Call swarm_park(handle='coordinator') to wait at zero token cost until a worker mentions @coordinator."
+            + wait_hint
         )
         return state
 
@@ -462,11 +518,18 @@ class SwarmStore:
         account_slot: str = "",
         open_in_new_window: bool = True,
         park_parent: bool = False,
+        coordinator_kind: str | None = None,
     ) -> dict[str, Any]:
         """Dynamically delegate a subagent that the extension spawns by opening a new Gemini chat."""
         brief_clean = (brief or "").strip()
         if not brief_clean:
             raise ValueError("brief is required to delegate a subagent")
+
+        explicit_coord_kind = (
+            _normalize_coordinator_kind(coordinator_kind)
+            if coordinator_kind is not None and str(coordinator_kind).strip()
+            else None
+        )
 
         parent = normalize_handle(parent_handle or "coordinator")
         role_clean = (role or "worker").strip().lower()
@@ -490,14 +553,15 @@ class SwarmStore:
                 base_clean = (base_branch or "").strip()
                 slots = [account_slot.strip().strip("/")] if (account_slot or "").strip() else ["u/0"]
                 title_clean = f"Delegation: {brief_clean[:48]}"
+                effective_coord_kind = explicit_coord_kind or "web"
                 conn.execute(
                     """
                     INSERT INTO swarms (
                         id, title, goal, repo_root, base_branch, status, stop_reason,
-                        account_slots_json, stall_notified_at, created_at, updated_at
-                    ) VALUES (?, ?, ?, ?, ?, 'ACTIVE', '', ?, '', ?, ?)
+                        account_slots_json, coordinator_kind, stall_notified_at, created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, 'ACTIVE', '', ?, ?, '', ?, ?)
                     """,
-                    (sid, title_clean, brief_clean, repo_clean, base_clean, json.dumps(slots), now, now),
+                    (sid, title_clean, brief_clean, repo_clean, base_clean, json.dumps(slots), effective_coord_kind, now, now),
                 )
                 conn.execute(
                     """
@@ -525,6 +589,18 @@ class SwarmStore:
                 sid = srow["id"]
                 repo_clean = (repo_root or "").strip() or srow["repo_root"]
                 base_clean = (base_branch or "").strip() or srow["base_branch"]
+                if explicit_coord_kind is not None:
+                    effective_coord_kind = explicit_coord_kind
+                    conn.execute(
+                        "UPDATE swarms SET coordinator_kind = ?, updated_at = ? WHERE id = ?",
+                        (effective_coord_kind, now, sid),
+                    )
+                else:
+                    effective_coord_kind = (
+                        srow["coordinator_kind"]
+                        if "coordinator_kind" in srow.keys() and srow["coordinator_kind"]
+                        else "web"
+                    )
                 # Ensure parent exists in roster so @parent wakeups work
                 prow = conn.execute(
                     "SELECT id FROM swarm_members WHERE swarm_id = ? AND handle = ?",
@@ -634,6 +710,7 @@ class SwarmStore:
         return {
             "ok": True,
             "swarm_id": sid,
+            "coordinator_kind": effective_coord_kind,
             "parent_handle": parent,
             "subagent": sub_dict,
             "post_id": post_id,
@@ -644,7 +721,11 @@ class SwarmStore:
                 + (
                     f"@{parent} is now parked (WAITING) until @{sub_handle} posts back mentioning @{parent}."
                     if park_parent
-                    else f"Call swarm_park(swarm_id='{sid}', handle='{parent}') when ready to wait for @{sub_handle}."
+                    else (
+                        f"Call swarm_wait(swarm_id='{sid}', handle='{parent}', wait_for=['{sub_handle}']) to wait for @{sub_handle}."
+                        if effective_coord_kind != "web"
+                        else f"Call swarm_park(swarm_id='{sid}', handle='{parent}') when ready to wait for @{sub_handle}."
+                    )
                 )
             ),
         }
@@ -737,6 +818,11 @@ class SwarmStore:
             "ok": True,
             "swarm_id": sid,
             "swarm_status": srow["status"],
+            "coordinator_kind": (
+                srow["coordinator_kind"]
+                if "coordinator_kind" in srow.keys() and srow["coordinator_kind"]
+                else "web"
+            ),
             "title": srow["title"],
             "goal": srow["goal"],
             "repo_root": srow["repo_root"],
@@ -1079,22 +1165,143 @@ class SwarmStore:
         return {
             "ok": True,
             "status": srow["status"],
-            "swarm": {
-                "swarm_id": sid,
-                "title": srow["title"],
-                "goal": srow["goal"],
-                "repo_root": srow["repo_root"],
-                "base_branch": srow["base_branch"],
-                "status": srow["status"],
-                "stop_reason": srow["stop_reason"],
-                "account_slots": json.loads(srow["account_slots_json"] or '["u/0"]'),
-                "created_at": _to_local_iso(srow["created_at"]),
-                "updated_at": _to_local_iso(srow["updated_at"]),
-            },
+            "swarm": self._swarm_to_dict(srow),
             "members": members,
             "posts": posts,
             "edges": edges,
         }
+
+    def _poll_wait_snapshot(
+        self,
+        *,
+        swarm_id: str | None,
+        handle: str,
+        wait_targets: list[str],
+    ) -> tuple[str | None, dict[str, Any]]:
+        """Read-only single-poll snapshot for wait_for_updates()."""
+        with self._connect_readonly() as conn:
+            srow = self._resolve_swarm_row(conn, swarm_id, active_only=(swarm_id is None))
+            if srow is None:
+                return (
+                    "not_found",
+                    {
+                        "ok": False,
+                        "reason": "not_found",
+                        "swarm_id": swarm_id or "",
+                        "unread_posts": [],
+                        "members": [],
+                        "swarm": None,
+                        "error": "No matching swarm found.",
+                    },
+                )
+            sid = srow["id"]
+            member_rows = conn.execute(
+                "SELECT * FROM swarm_members WHERE swarm_id = ? ORDER BY datetime(created_at) ASC",
+                (sid,),
+            ).fetchall()
+            mrow = next((r for r in member_rows if r["handle"] == handle), None)
+            last_read = int(mrow["last_read_post_id"] or 0) if mrow is not None else 0
+            unread_rows = conn.execute(
+                "SELECT * FROM swarm_posts WHERE swarm_id = ? AND id > ? ORDER BY id ASC",
+                (sid, last_read),
+            ).fetchall()
+            max_row = conn.execute(
+                "SELECT COALESCE(MAX(id), 0) AS mx FROM swarm_posts WHERE swarm_id = ?",
+                (sid,),
+            ).fetchone()
+            max_post_id = int(max_row["mx"] if max_row else 0)
+
+        swarm_dict = self._swarm_to_dict(srow)
+        unread_posts = [self._post_to_dict(r) for r in unread_rows]
+        members = [self._member_to_dict(r, max_post_id) for r in member_rows]
+        members_by_handle = {m["handle"]: m for m in members}
+
+        reason: str | None = None
+        # (c) Swarm is DONE or STOPPED
+        if srow["status"] in ("DONE", "STOPPED"):
+            reason = f"swarm_{srow['status'].lower()}"
+        else:
+            # (a) Unread posts mention @<handle> or @all (or @workers for non-coordinator members)
+            is_worker = mrow is not None and mrow["role"] != "coordinator"
+            for p in unread_posts:
+                if p["author"] == handle:
+                    continue
+                mentions = set(p["mentions"])
+                if (
+                    handle in mentions
+                    or "all" in mentions
+                    or (is_worker and "workers" in mentions)
+                ):
+                    reason = "mention"
+                    break
+
+            # (b) All handles in wait_for have posted an update/verdict or entered WAITING/KILLED
+            if reason is None and wait_targets:
+                all_done = True
+                for target in wait_targets:
+                    tm = members_by_handle.get(target)
+                    in_terminal_wait = tm is not None and tm["raw_status"] in ("WAITING", "KILLED")
+                    has_update = any(
+                        p["author"] == target and p["kind"] in ("update", "verdict")
+                        for p in unread_posts
+                    )
+                    if not (in_terminal_wait or has_update):
+                        all_done = False
+                        break
+                if all_done:
+                    reason = "wait_for_complete"
+
+        payload = {
+            "ok": True,
+            "reason": reason or "timeout",
+            "swarm_id": sid,
+            "unread_posts": unread_posts,
+            "members": members,
+            "swarm": swarm_dict,
+        }
+        return reason, payload
+
+    def wait_for_updates(
+        self,
+        swarm_id: str | None = None,
+        handle: str = "coordinator",
+        wait_for: list[str] | None = None,
+        timeout_sec: float = 300.0,
+        poll_interval_sec: float = 1.5,
+    ) -> dict[str, Any]:
+        """Block and poll SQLite (read-only short connections) until an update wakes @handle."""
+        h = normalize_handle(handle or "coordinator")
+        timeout = max(0.0, float(300.0 if timeout_sec is None else timeout_sec))
+        interval = max(0.02, min(float(1.5 if poll_interval_sec is None else poll_interval_sec), 30.0))
+
+        raw_targets: list[str] = []
+        if isinstance(wait_for, str):
+            raw_targets = [part.strip() for part in wait_for.split(",") if part.strip()]
+        elif wait_for is not None:
+            raw_targets = [str(x).strip() for x in wait_for if str(x).strip()]
+
+        wait_targets: list[str] = []
+        seen_targets: set[str] = set()
+        for item in raw_targets:
+            nh = normalize_handle(item)
+            if nh not in seen_targets:
+                seen_targets.add(nh)
+                wait_targets.append(nh)
+
+        deadline = time.monotonic() + timeout
+        while True:
+            reason, payload = self._poll_wait_snapshot(
+                swarm_id=swarm_id,
+                handle=h,
+                wait_targets=wait_targets,
+            )
+            if reason is not None:
+                return payload
+            remaining = deadline - time.monotonic()
+            if remaining <= 0.0:
+                payload["reason"] = "timeout"
+                return payload
+            time.sleep(min(interval, remaining))
 
     def get_member_next(self, *, swarm_id: str, handle: str) -> dict[str, Any]:
         h = normalize_handle(handle)
@@ -1172,6 +1379,11 @@ class SwarmStore:
                         "title": r["title"],
                         "goal": r["goal"],
                         "status": r["status"],
+                        "coordinator_kind": (
+                            r["coordinator_kind"]
+                            if "coordinator_kind" in r.keys() and r["coordinator_kind"]
+                            else "web"
+                        ),
                         "member_count": int(cnt),
                         "created_at": _to_local_iso(r["created_at"]),
                         "updated_at": _to_local_iso(r["updated_at"]),
