@@ -1,8 +1,8 @@
 const DEFAULT_PROMPT = "Use @gembridge-loop and @Gembridge to continue loop {loop_id}.";
 
-function bridgeRequest(path, method = "GET", body = null) {
+function runtimeMessage(payload) {
   return new Promise((resolve) => {
-    chrome.runtime.sendMessage({ type: "BRIDGE_REQUEST", path, method, body }, (resp) => {
+    chrome.runtime.sendMessage(payload, (resp) => {
       if (chrome.runtime.lastError) {
         resolve({ ok: false, offline: true, error: chrome.runtime.lastError.message });
         return;
@@ -12,16 +12,58 @@ function bridgeRequest(path, method = "GET", body = null) {
   });
 }
 
+function bridgeRequest(path, method = "GET", body = null) {
+  return runtimeMessage({ type: "BRIDGE_REQUEST", path, method, body });
+}
+
+async function updateBinding(chatPath, patch) {
+  const resp = await runtimeMessage({ type: "UPDATE_BINDING", chatPath, patch });
+  if (resp && resp.ok) return resp.bindings;
+  const next = await getBindings();
+  if (patch === null) delete next[chatPath];
+  else next[chatPath] = { ...(next[chatPath] || {}), ...patch };
+  await chrome.storage.local.set({ bindings: next });
+  return next;
+}
+
+async function clearBindings({ loopId = "", all = false }) {
+  const resp = await runtimeMessage({ type: "CLEAR_BINDINGS", loopId, all });
+  if (resp && resp.ok) return resp.bindings;
+  const next = all ? {} : await getBindings();
+  if (!all && loopId) {
+    for (const [p, b] of Object.entries(next)) {
+      if (b?.loopId === loopId) delete next[p];
+    }
+  }
+  await chrome.storage.local.set({ bindings: next });
+  return next;
+}
+
 async function getActiveTab() {
   const tabs = await chrome.tabs.query({ active: true, currentWindow: true });
   return tabs[0] || null;
 }
 
+function mergeBindingEntry(prev, next) {
+  if (!prev) return next;
+  if (!next) return prev;
+  const prevBound = Boolean(prev.enabled && String(prev.loopId || "").trim());
+  const nextBound = Boolean(next.enabled && String(next.loopId || "").trim());
+  if (prevBound !== nextBound) return nextBound ? next : prev;
+  if (Boolean(prev.enabled) !== Boolean(next.enabled)) return next.enabled ? next : prev;
+  return (next.createdAt || 0) >= (prev.createdAt || 0) ? next : prev;
+}
+
 async function getBindings() {
   const raw = await chrome.storage.local.get(["bindings", "enabled", "pinnedPath"]);
-  let bindings = raw.bindings && typeof raw.bindings === "object" ? { ...raw.bindings } : {};
+  const rawB = raw.bindings && typeof raw.bindings === "object" ? raw.bindings : {};
+  const bindings = {};
+  for (const [k, v] of Object.entries(rawB)) {
+    const norm = normalizeChatPath(k);
+    bindings[norm] = mergeBindingEntry(bindings[norm], v);
+  }
   if (Object.keys(bindings).length === 0 && raw.enabled && raw.pinnedPath) {
-    bindings[String(raw.pinnedPath)] = {
+    bindings[normalizeChatPath(raw.pinnedPath)] = {
       loopId: "",
       enabled: true,
       title: "",
@@ -40,18 +82,28 @@ function escapeHtml(s) {
     .replace(/"/g, "&quot;");
 }
 
+function normalizeChatPath(pathname) {
+  const raw = String(pathname || "").replace(/\/+$/, "");
+  return raw.replace(/^\/u\/0(?=\/|$)/, "") || "/";
+}
+
 function parseAccountTag(pathname) {
   const m = String(pathname || "").match(/^\/u\/(\d+)\//);
   return m ? `u/${m[1]}` : "u/0";
 }
 
 function shortChatId(pathname) {
-  const m = String(pathname || "").match(/\/app\/([A-Za-z0-9_-]+)/);
-  return m ? m[1].slice(0, 8) : String(pathname || "/").slice(0, 14);
+  const p = String(pathname || "");
+  const mApp = p.match(/\/app\/([A-Za-z0-9_-]+)/);
+  if (mApp) return mApp[1].slice(0, 8);
+  const mGem = p.match(/\/gem\/[A-Za-z0-9_-]+\/([A-Za-z0-9_-]+)/);
+  if (mGem) return `gem:${mGem[1].slice(0, 6)}`;
+  return (p || "/").slice(0, 14);
 }
 
 function isRealChatPath(pathname) {
-  return /^\/(?:u\/\d+\/)?app\/[A-Za-z0-9_-]{6,}/.test(String(pathname || ""));
+  const norm = normalizeChatPath(pathname);
+  return /^\/(?:u\/\d+\/)?(?:app\/[A-Za-z0-9_-]{6,}|gem\/[A-Za-z0-9_-]+\/[A-Za-z0-9_-]{6,})$/.test(norm);
 }
 
 function setActionMsg(text) {
@@ -87,6 +139,42 @@ function sendToTab(tabId, msg) {
 let cachedLoops = [];
 let currentTab = null;
 let currentPath = "";
+let activePromptTargetId = "";
+let lastBridgeOffline = true;
+
+function syncLoopPromptEditor(targetLoopId, offline = false) {
+  const loopPromptEl = document.getElementById("loopPrompt");
+  const targetSpan = document.getElementById("loopPromptTarget");
+  const saveLoopBtn = document.getElementById("saveLoopPromptBtn");
+  const clearLoopBtn = document.getElementById("clearLoopPromptBtn");
+  if (!loopPromptEl) return;
+
+  const lp = targetLoopId ? cachedLoops.find((l) => l.loop_id === targetLoopId) || null : null;
+  const targetChanged = targetLoopId !== activePromptTargetId;
+  activePromptTargetId = lp ? lp.loop_id : "";
+
+  if (!lp || offline) {
+    if (targetSpan) targetSpan.textContent = "(select or bind a loop)";
+    loopPromptEl.disabled = true;
+    if (document.activeElement !== loopPromptEl || targetChanged) {
+      loopPromptEl.value = "";
+    }
+    if (saveLoopBtn) saveLoopBtn.disabled = true;
+    if (clearLoopBtn) clearLoopBtn.disabled = true;
+    return;
+  }
+
+  const customMsg = String(lp.continue_prompt || "").trim();
+  if (targetSpan) {
+    targetSpan.textContent = `(${lp.loop_id}${customMsg ? " · custom" : " · global default"})`;
+  }
+  loopPromptEl.disabled = false;
+  if (document.activeElement !== loopPromptEl || targetChanged) {
+    loopPromptEl.value = customMsg;
+  }
+  if (saveLoopBtn) saveLoopBtn.disabled = false;
+  if (clearLoopBtn) clearLoopBtn.disabled = !customMsg;
+}
 
 async function refresh() {
   const badge = document.getElementById("bridgeBadge");
@@ -140,7 +228,7 @@ async function refresh() {
   currentPath = "";
   if (onGemini) {
     try {
-      currentPath = new URL(tab.url).pathname;
+      currentPath = normalizeChatPath(new URL(tab.url).pathname);
     } catch {}
   }
 
@@ -152,9 +240,10 @@ async function refresh() {
   }
 
   cachedLoops = Array.isArray(loopsResp.data?.loops) ? loopsResp.data.loops : [];
+  lastBridgeOffline = !loopsResp.ok || Boolean(loopsResp.offline);
   const loopById = new Map(cachedLoops.map((l) => [l.loop_id, l]));
   const thisBinding = currentPath ? bindings[currentPath] || null : null;
-  const thisBoundLoop = thisBinding?.loopId ? loopById.get(thisBinding.loopId) || null : null;
+  const thisBoundLoop = thisBinding?.enabled && thisBinding?.loopId ? loopById.get(thisBinding.loopId) || null : null;
 
   if (!loopsResp.ok || loopsResp.offline) {
     badge.textContent = "Offline";
@@ -213,6 +302,12 @@ async function refresh() {
     loopSelect.value = "";
   }
 
+  const promptTargetId =
+    thisBoundLoop?.loop_id ||
+    (loopSelect.value && loopById.has(loopSelect.value) ? loopSelect.value : "") ||
+    (cachedLoops.length === 1 ? cachedLoops[0].loop_id : "");
+  syncLoopPromptEditor(promptTargetId, lastBridgeOffline);
+
   const isAttached = Boolean(thisBinding && thisBinding.enabled);
   const realChat = onGemini && isRealChatPath(currentPath);
   if (isAttached) {
@@ -223,7 +318,8 @@ async function refresh() {
     toggleBtn.className = "primary";
   }
   toggleBtn.disabled = !isAttached && !realChat;
-  if (onGemini && !realChat && !isAttached) {
+  const actionMsgEl = document.getElementById("actionMsg");
+  if (onGemini && !realChat && !isAttached && (!actionMsgEl || !actionMsgEl.textContent)) {
     setActionMsg("Send a message first (or mention @gembridge-loop to auto-attach).");
   }
   const nudgeBtn = document.getElementById("nudgeBtn");
@@ -231,40 +327,66 @@ async function refresh() {
   stopBtn.disabled = !loopsResp.ok || loopsResp.offline || (cachedLoops.length === 0 && !thisBinding?.loopId);
   stopBtn.textContent = thisBinding?.loopId ? "Stop This Loop" : "Stop Loop";
 
-  // Render active bindings list across all chats/accounts
+  // Render active bindings AND detected open Gemini chat windows across all accounts (/u/0, /u/1, /u/2, /u/3, ...)
   const enabledEntries = Object.entries(bindings).filter(([, b]) => b && b.enabled);
+  const enabledPathSet = new Set(enabledEntries.map(([p]) => normalizeChatPath(p)));
   const tabByPath = new Map();
+  const detectedUnboundTabs = [];
   for (const t of allGeminiTabs) {
     if (!t.id || !t.url) continue;
     try {
-      tabByPath.set(new URL(t.url).pathname, t);
+      const p = normalizeChatPath(new URL(t.url).pathname);
+      const existing = tabByPath.get(p);
+      if (!existing) {
+        tabByPath.set(p, t);
+        if (isRealChatPath(p) && !enabledPathSet.has(p)) {
+          detectedUnboundTabs.push({ path: p, tab: t });
+        }
+      } else if ((existing.discarded && !t.discarded) || (!existing.active && t.active && !t.discarded)) {
+        tabByPath.set(p, t);
+        const idx = detectedUnboundTabs.findIndex((x) => x.path === p);
+        if (idx >= 0) detectedUnboundTabs[idx].tab = t;
+      }
     } catch {}
   }
 
-  if (enabledEntries.length > 0 || cachedLoops.length > 1) {
+  detectedUnboundTabs.sort((a, b) => {
+    const idx = (p) => {
+      const m = String(p || "").match(/^\/u\/(\d+)(?:\/|$)/);
+      return m ? Number(m[1]) : 0;
+    };
+    return idx(a.path) - idx(b.path) || a.path.localeCompare(b.path);
+  });
+
+  if (enabledEntries.length > 0 || detectedUnboundTabs.length > 0 || cachedLoops.length > 1) {
     bindingsCard.style.display = "block";
-    bindingsCount.textContent = String(enabledEntries.length);
+    bindingsCount.textContent =
+      detectedUnboundTabs.length > 0
+        ? `${enabledEntries.length} / ${enabledEntries.length + detectedUnboundTabs.length} open`
+        : String(enabledEntries.length);
     stopAllBtn.style.display = cachedLoops.length > 1 ? "inline-block" : "none";
 
-    if (enabledEntries.length === 0) {
+    if (enabledEntries.length === 0 && detectedUnboundTabs.length === 0) {
       bindingsList.innerHTML = '<div class="muted">No chats attached yet.</div>';
     } else {
       bindingsList.innerHTML = "";
       for (const [chatPath, b] of enabledEntries) {
+        const normPath = normalizeChatPath(chatPath);
         const lp = b.loopId ? loopById.get(b.loopId) : null;
-        const openTab = tabByPath.get(chatPath);
+        const openTab = tabByPath.get(normPath);
         const item = document.createElement("div");
         item.className = "binding-item";
 
         const titleText = lp?.title || b.title || b.loopId || "Auto (unclaimed)";
+        const customBadge = lp?.continue_prompt ? '<span class="pill">custom msg</span>' : "";
         const statusText = lp ? `${lp.status} · #${lp.iteration}` : b.loopId ? "ended" : "waiting";
-        const isCurrent = chatPath === currentPath;
+        const isCurrent = normPath === currentPath;
 
         item.innerHTML = `
           <div class="binding-meta">
             <div class="binding-title">${escapeHtml(titleText)}</div>
             <div class="binding-sub">
-              <span class="pill">${escapeHtml(parseAccountTag(chatPath))}</span>${escapeHtml(shortChatId(chatPath))}${isCurrent ? " (here)" : ""} · ${escapeHtml(statusText)}
+              <span class="pill">${escapeHtml(parseAccountTag(normPath))}</span>${customBadge}${escapeHtml(shortChatId(normPath))}${isCurrent ? " (here)" : ""} · ${escapeHtml(statusText)}
             </div>
           </div>
           <div class="binding-actions"></div>
@@ -285,13 +407,62 @@ async function refresh() {
         rmBtn.textContent = "×";
         rmBtn.title = "Unbind this chat";
         rmBtn.addEventListener("click", async () => {
-          const next = await getBindings();
-          delete next[chatPath];
-          await chrome.storage.local.set({ bindings: next });
+          await updateBinding(normPath, null);
           setActionMsg("Unbound chat.");
           await refresh();
         });
         actions.appendChild(rmBtn);
+        bindingsList.appendChild(item);
+      }
+
+      for (const { path: tabPath, tab: openTab } of detectedUnboundTabs) {
+        const item = document.createElement("div");
+        item.className = "binding-item";
+        const isCurrent = tabPath === currentPath;
+        const rawTitle = String(openTab.title || "").replace(/\s*-\s*Google Gemini$/i, "").trim();
+        const titleText = rawTitle || shortChatId(tabPath);
+
+        item.innerHTML = `
+          <div class="binding-meta">
+            <div class="binding-title">${escapeHtml(titleText)}</div>
+            <div class="binding-sub">
+              <span class="pill">${escapeHtml(parseAccountTag(tabPath))}</span>${escapeHtml(shortChatId(tabPath))}${isCurrent ? " (here)" : ""} · detected
+            </div>
+          </div>
+          <div class="binding-actions"></div>
+        `;
+        const actions = item.querySelector(".binding-actions");
+        const attachBtn = document.createElement("button");
+        attachBtn.className = "primary btn-sm";
+        attachBtn.textContent = "Attach";
+        attachBtn.addEventListener("click", async () => {
+          if (openTab.discarded) {
+            try {
+              await chrome.tabs.reload(openTab.id);
+            } catch {}
+          } else {
+            await ensureContentScript(openTab.id);
+          }
+          await updateBinding(tabPath, {
+            loopId: "",
+            enabled: true,
+            title: titleText,
+            createdAt: Date.now()
+          });
+          setActionMsg(`Attached ${parseAccountTag(tabPath)} · ${shortChatId(tabPath)}.`);
+          await refresh();
+        });
+        actions.appendChild(attachBtn);
+        if (!isCurrent) {
+          const goBtn = document.createElement("button");
+          goBtn.className = "secondary btn-sm";
+          goBtn.textContent = "Go";
+          goBtn.addEventListener("click", async () => {
+            await chrome.tabs.update(openTab.id, { active: true });
+            if (openTab.windowId) await chrome.windows.update(openTab.windowId, { focused: true });
+          });
+          actions.appendChild(goBtn);
+        }
         bindingsList.appendChild(item);
       }
     }
@@ -301,17 +472,16 @@ async function refresh() {
 }
 
 document.getElementById("loopSelect").addEventListener("change", async (e) => {
-  if (!currentPath) return;
   const selectedId = String(e.target.value || "").trim();
+  syncLoopPromptEditor(selectedId || (cachedLoops.length === 1 ? cachedLoops[0].loop_id : ""), lastBridgeOffline);
+  if (!currentPath) return;
   const bindings = await getBindings();
   if (bindings[currentPath]?.enabled) {
     const lp = cachedLoops.find((l) => l.loop_id === selectedId);
-    bindings[currentPath] = {
-      ...bindings[currentPath],
+    await updateBinding(currentPath, {
       loopId: selectedId,
       title: lp?.title || ""
-    };
-    await chrome.storage.local.set({ bindings });
+    });
     setActionMsg(selectedId ? `Bound this chat to ${selectedId}.` : "Set to auto-bind.");
     await refresh();
   }
@@ -321,20 +491,18 @@ document.getElementById("toggleBtn").addEventListener("click", async () => {
   if (!currentTab?.id || !currentPath) return;
   const bindings = await getBindings();
   if (bindings[currentPath]?.enabled) {
-    delete bindings[currentPath];
-    await chrome.storage.local.set({ bindings });
+    await updateBinding(currentPath, null);
     setActionMsg("Paused this chat.");
   } else {
     await ensureContentScript(currentTab.id);
     const selectedId = String(document.getElementById("loopSelect")?.value || "").trim();
     const lp = cachedLoops.find((l) => l.loop_id === selectedId);
-    bindings[currentPath] = {
+    await updateBinding(currentPath, {
       loopId: selectedId,
       enabled: true,
       title: lp?.title || "",
       createdAt: Date.now()
-    };
-    await chrome.storage.local.set({ bindings });
+    });
     setActionMsg(selectedId ? `Attached to ${selectedId}!` : "Attached this chat!");
   }
   await refresh();
@@ -346,15 +514,51 @@ document.getElementById("nudgeBtn").addEventListener("click", async () => {
     setActionMsg("No active Gemini tab.");
     return;
   }
+  const selectedId = String(document.getElementById("loopSelect")?.value || "").trim();
   setActionMsg("Sending...");
-  let res = await sendToTab(tab.id, { type: "SEND_NOW" });
+  let res = await sendToTab(tab.id, { type: "SEND_NOW", loopId: selectedId });
   if (res.missingReceiver) {
     const injected = await ensureContentScript(tab.id);
     if (injected) {
-      res = await sendToTab(tab.id, { type: "SEND_NOW" });
+      res = await sendToTab(tab.id, { type: "SEND_NOW", loopId: selectedId });
     }
   }
   setActionMsg(res.ok ? "Sent!" : res.reason || "Could not send.");
+});
+
+document.getElementById("saveLoopPromptBtn").addEventListener("click", async () => {
+  if (!activePromptTargetId) {
+    setActionMsg("Select or bind a loop first.");
+    return;
+  }
+  const el = document.getElementById("loopPrompt");
+  const val = String(el?.value || "").trim();
+  const res = await bridgeRequest("/prompt", "POST", {
+    loop_id: activePromptTargetId,
+    continue_prompt: val
+  });
+  if (!res.ok || !res.data?.ok) {
+    setActionMsg(res.offline ? "Bridge offline — could not save." : (res.data?.error || res.error || "Failed to save loop message."));
+    return;
+  }
+  setActionMsg(val ? `Saved custom message for ${activePromptTargetId}.` : `Cleared override for ${activePromptTargetId} (using global default).`);
+  await refresh();
+});
+
+document.getElementById("clearLoopPromptBtn").addEventListener("click", async () => {
+  if (!activePromptTargetId) return;
+  const res = await bridgeRequest("/prompt", "POST", {
+    loop_id: activePromptTargetId,
+    continue_prompt: ""
+  });
+  if (!res.ok || !res.data?.ok) {
+    setActionMsg(res.offline ? "Bridge offline — could not reset." : (res.data?.error || res.error || "Failed to reset loop message."));
+    return;
+  }
+  const el = document.getElementById("loopPrompt");
+  if (el) el.value = "";
+  setActionMsg(`${activePromptTargetId} now uses global default.`);
+  await refresh();
 });
 
 document.getElementById("savePromptBtn").addEventListener("click", async () => {
@@ -363,14 +567,14 @@ document.getElementById("savePromptBtn").addEventListener("click", async () => {
   const toSave = !val || val === DEFAULT_PROMPT ? "" : val;
   await chrome.storage.local.set({ continuePrompt: toSave });
   if (promptEl) promptEl.value = toSave || DEFAULT_PROMPT;
-  setActionMsg(toSave ? "Custom loop message saved." : "Using default loop message.");
+  setActionMsg(toSave ? "Global default message saved." : "Using built-in global default.");
 });
 
 document.getElementById("resetPromptBtn").addEventListener("click", async () => {
   const promptEl = document.getElementById("continuePrompt");
   await chrome.storage.local.set({ continuePrompt: "" });
   if (promptEl) promptEl.value = DEFAULT_PROMPT;
-  setActionMsg("Reset to default loop message.");
+  setActionMsg("Reset global default message.");
 });
 
 document.getElementById("stopBtn").addEventListener("click", async () => {
@@ -387,24 +591,29 @@ document.getElementById("stopBtn").addEventListener("click", async () => {
     return;
   }
 
-  await bridgeRequest("/stop", "POST", {
+  const res = await bridgeRequest("/stop", "POST", {
     loop_id: targetId,
     reason: "Stopped from Chrome extension popup"
   });
-  for (const [p, b] of Object.entries(bindings)) {
-    if (b?.loopId === targetId) delete bindings[p];
+  if (!res.ok) {
+    setActionMsg(res.offline ? "Bridge offline — could not stop." : (res.data?.error || res.error || "Stop failed."));
+    return;
   }
-  await chrome.storage.local.set({ bindings });
+  await clearBindings({ loopId: targetId });
   setActionMsg(`Stopped ${targetId}.`);
   await refresh();
 });
 
 document.getElementById("stopAllBtn").addEventListener("click", async () => {
-  await bridgeRequest("/stop", "POST", {
+  const res = await bridgeRequest("/stop", "POST", {
     stop_all: true,
     reason: "Stopped all loops from Chrome extension popup"
   });
-  await chrome.storage.local.set({ bindings: {} });
+  if (!res.ok) {
+    setActionMsg(res.offline ? "Bridge offline — could not stop all." : (res.data?.error || res.error || "Stop all failed."));
+    return;
+  }
+  await clearBindings({ all: true });
   setActionMsg("Stopped all loops.");
   await refresh();
 });

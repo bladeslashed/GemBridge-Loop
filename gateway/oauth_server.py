@@ -1394,9 +1394,11 @@ def build_oauth_routes(
                     request=request,
                     allow_methods="POST, OPTIONS",
                 )
-            clean_uris.append(u.strip())
+            u_clean = u.strip()
+            if u_clean not in clean_uris:
+                clean_uris.append(u_clean)
 
-        client_name = str(body.get("client_name") or "Remote MCP Client").strip() or "Remote MCP Client"
+        client_name = (str(body.get("client_name") or "Remote MCP Client").strip() or "Remote MCP Client")[:120]
         reg = await asyncio.to_thread(oauth_store.register_client, client_name, clean_uris)
         audit_event(ip, "POST", "/oauth/register", 201, {"client_id": reg["client_id"], "client_name": reg["client_name"]})
         return _no_store_json(reg, status_code=201, request=request, allow_methods="POST, OPTIONS")
@@ -1414,7 +1416,7 @@ def build_oauth_routes(
             return None, "Unknown client_id (register first via POST /oauth/register)."
         if redirect_uri not in client["redirect_uris"]:
             return None, "redirect_uri does not match registered client."
-        if code_challenge_method != "S256" or not (43 <= len(code_challenge) <= 128):
+        if code_challenge_method != "S256" or not re.fullmatch(r"[A-Za-z0-9_-]{43,128}", code_challenge):
             return None, "PKCE S256 code_challenge is mandatory."
         return client, ""
 
@@ -1519,8 +1521,13 @@ def build_oauth_routes(
             return HTMLResponse(page, status_code=400, headers=_consent_headers())
 
         def _redirect_with(extra: dict[str, str]) -> RedirectResponse:
-            sep = "&" if "?" in redirect_uri else "?"
             q = {k: v for k, v in extra.items() if v}
+            if not q:
+                return RedirectResponse(redirect_uri, status_code=302, headers={"Cache-Control": "no-store"})
+            if redirect_uri.endswith(("?", "&")):
+                sep = ""
+            else:
+                sep = "&" if "?" in redirect_uri else "?"
             return RedirectResponse(f"{redirect_uri}{sep}{urlencode(q)}", status_code=302, headers={"Cache-Control": "no-store"})
 
         if form.get("deny") == "1" or form.get("decision") == "deny":

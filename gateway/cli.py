@@ -94,7 +94,7 @@ def _probe_port_state(port: int) -> str:
         with opener.open(f"http://127.0.0.1:{port}/health", timeout=1.0) as resp:
             if resp.status == 200:
                 body = resp.read(512).decode("utf-8", errors="replace")
-                if "task-gateway" in body or "gembridge" in body.lower():
+                if "task-gateway" in body.lower() or "gembridge" in body.lower():
                     return "gembridge"
                 return "other"
     except Exception:
@@ -274,7 +274,11 @@ def _is_tailscale_funnel_available() -> bool:
 def _copy_clipboard(secret: str) -> bool:
     try:
         if IS_WIN:
-            subprocess.run(["clip"], input=secret.encode("ascii"), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True, timeout=5, creationflags=CREATE_NO_WINDOW)
+            try:
+                raw = secret.encode("ascii")
+            except UnicodeEncodeError:
+                raw = secret.encode("utf-16-le")
+            subprocess.run(["clip"], input=raw, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True, timeout=5, creationflags=CREATE_NO_WINDOW)
             return True
         if sys.platform == "darwin" and shutil.which("pbcopy"):
             subprocess.run(["pbcopy"], input=secret.encode("utf-8"), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True, timeout=5)
@@ -351,7 +355,7 @@ def _ensure_ripgreprc(home_dir: Path) -> None:
 
 def _validate_home_dir(home_dir: Path) -> Path:
     resolved = home_dir.expanduser().resolve()
-    if resolved == resolved.parent or resolved == Path.home().resolve():
+    if cfg.is_broad_root_dir(resolved):
         raise ValueError(
             f"Refusing to use filesystem root or user home directory ({resolved}) as control plane."
         )
@@ -471,7 +475,8 @@ def _run_up(args: argparse.Namespace) -> int:
                 webbrowser.open(f"http://127.0.0.1:{port}/ui")
             return 2
         if port_state == "other":
-            sys.stderr.write(f"[ERROR] Port {port} on 127.0.0.1 is already in use by another process. Try --port {port + 1}.\n")
+            alt_port = port + 1 if port < 65535 else 8788
+            sys.stderr.write(f"[ERROR] Port {port} on 127.0.0.1 is already in use by another process. Try --port {alt_port}.\n")
             return 2
 
         sub_env = os.environ.copy()
@@ -691,7 +696,8 @@ def _run_up(args: argparse.Namespace) -> int:
             webbrowser.open(f"http://127.0.0.1:{port}/ui")
         return 2
     if port_state == "other":
-        sys.stderr.write(f"[ERROR] Port {port} on 127.0.0.1 is already in use by another process. Try --port {port + 1}.\n")
+        alt_port = port + 1 if port < 65535 else 8788
+        sys.stderr.write(f"[ERROR] Port {port} on 127.0.0.1 is already in use by another process. Try --port {alt_port}.\n")
         return 2
 
     # Resolve tunnel mode: prefer stable Tailscale Funnel over ephemeral cloudflared when Funnel is available

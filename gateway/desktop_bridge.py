@@ -158,16 +158,23 @@ def _open_file_action(payload: dict[str, Any], path_validator: Callable[[str], A
     if path_validator is None:
         raise PermissionError("path_validator is required for open_file")
 
+    raw_cand = Path(raw_path.strip()).expanduser()
+    if cfg.is_link_or_junction(raw_cand):
+        raise PermissionError(f"Refusing to open symlink or junction: {raw_path}")
+
     validated = path_validator(raw_path.strip())
     if isinstance(validated, bool):
         if not validated:
             raise PermissionError(f"Path rejected by workspace validator: {raw_path}")
-        resolved = Path(raw_path.strip()).expanduser().resolve(strict=True)
+        cand = raw_cand
     elif isinstance(validated, (Path, str)):
-        resolved = Path(validated).resolve(strict=True)
+        cand = Path(validated)
     else:
         raise PermissionError(f"Invalid path_validator return type for: {raw_path}")
 
+    if cfg.is_link_or_junction(cand):
+        raise PermissionError(f"Refusing to open symlink or junction: {raw_path}")
+    resolved = cand.resolve(strict=True)
     if cfg.is_link_or_junction(resolved):
         raise PermissionError(f"Refusing to open symlink or junction: {raw_path}")
     if not resolved.exists():
@@ -212,7 +219,12 @@ def _notify_action(payload: dict[str, Any]) -> dict[str, Any]:
 
     _check_notify_rate_limit()
 
-    env = os.environ.copy()
+    env = {
+        k: v
+        for k, v in os.environ.items()
+        if k not in {"TASK_GATEWAY_TOKEN", "LAGK_ENV_FILE"}
+        and not k.startswith("LOCAL_SHELL_MCP_")
+    }
     env["GB_NOTIFY_TITLE"] = title
     env["GB_NOTIFY_BODY"] = body
     delivered = False
@@ -312,7 +324,7 @@ def _clipboard_write_action(payload: dict[str, Any]) -> dict[str, Any]:
                 raise RuntimeError("Clipboard utility (Set-Clipboard / clip) not available")
             proc = subprocess.run(
                 [clip_bin],
-                input=text.encode("utf-16"),
+                input=text.encode("utf-16-le"),
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
                 timeout=5,

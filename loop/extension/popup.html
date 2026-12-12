@@ -178,12 +178,18 @@
 
   <div class="card">
     <details id="promptDetails">
-      <summary>Loop Message</summary>
-      <label for="continuePrompt">Auto-continue prompt (optional <code>{loop_id}</code>)</label>
-      <textarea id="continuePrompt" rows="3" spellcheck="false" placeholder="Use @gembridge-loop and @Gembridge to continue loop {loop_id}."></textarea>
+      <summary>Loop Messages</summary>
+      <label for="loopPrompt">This loop's override <span id="loopPromptTarget" class="muted"></span></label>
+      <textarea id="loopPrompt" rows="2" spellcheck="false" placeholder="Leave blank to use global default..."></textarea>
       <div class="row">
-        <button id="savePromptBtn" class="secondary">Save Message</button>
-        <button id="resetPromptBtn" class="secondary">Reset</button>
+        <button id="saveLoopPromptBtn" class="primary">Save for Loop</button>
+        <button id="clearLoopPromptBtn" class="secondary">Use Default</button>
+      </div>
+      <label for="continuePrompt" style="margin-top:10px;">Global default message (optional <code>{loop_id}</code>)</label>
+      <textarea id="continuePrompt" rows="2" spellcheck="false" placeholder="Use @gembridge-loop and @Gembridge to continue loop {loop_id}."></textarea>
+      <div class="row">
+        <button id="savePromptBtn" class="secondary">Save Global</button>
+        <button id="resetPromptBtn" class="secondary">Reset Global</button>
       </div>
     </details>
   </div>

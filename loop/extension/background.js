@@ -6,11 +6,12 @@ let pollInFlight = false;
 let lastIconKey = "";
 const spawningInFlight = new Set(); // `${swarmId}:${handle}`
 const pendingSpawns = new Map(); // tabId -> spawn payload
+let bindingQueue = Promise.resolve();
 const lastReloadByTab = new Map();
 
 function normalizeChatPath(p) {
   const raw = String(p || "").replace(/\/+$/, "");
-  return raw.replace(/^\/u\/0(?=\/)/, "") || "/";
+  return raw.replace(/^\/u\/0(?=\/|$)/, "") || "/";
 }
 
 function parseAccountSlot(pathname) {
@@ -42,6 +43,22 @@ async function persistPendingSpawns() {
   } catch {}
 }
 
+function mergeBindingEntry(prev, next) {
+  if (!prev) return next;
+  if (!next) return prev;
+  const prevBound = Boolean(prev.enabled && String(prev.loopId || "").trim());
+  const nextBound = Boolean(next.enabled && String(next.loopId || "").trim());
+  if (prevBound !== nextBound) return nextBound ? next : prev;
+  if (Boolean(prev.enabled) !== Boolean(next.enabled)) return next.enabled ? next : prev;
+  return (next.createdAt || 0) >= (prev.createdAt || 0) ? next : prev;
+}
+
+function runBindingOp(fn) {
+  const next = bindingQueue.then(fn, fn);
+  bindingQueue = next.catch(() => {});
+  return next;
+}
+
 async function fetchBridge(path, method = "GET", body = null) {
   const payload = body ? JSON.stringify(body) : undefined;
   try {
@@ -59,16 +76,25 @@ async function fetchBridge(path, method = "GET", body = null) {
 
 async function getBindings() {
   const raw = await chrome.storage.local.get(["bindings", "enabled", "pinnedPath"]);
-  let bindings = raw.bindings && typeof raw.bindings === "object" ? { ...raw.bindings } : {};
+  const rawB = raw.bindings && typeof raw.bindings === "object" ? raw.bindings : {};
+  const bindings = {};
+  let migrated = false;
+  for (const [k, v] of Object.entries(rawB)) {
+    const norm = normalizeChatPath(k);
+    if (norm !== k) migrated = true;
+    bindings[norm] = mergeBindingEntry(bindings[norm], v);
+  }
   // One-time migration from legacy single-chat storage
   if (Object.keys(bindings).length === 0 && raw.enabled && raw.pinnedPath) {
-    bindings[String(raw.pinnedPath)] = {
+    bindings[normalizeChatPath(raw.pinnedPath)] = {
       loopId: "",
       enabled: true,
       title: "",
       createdAt: Date.now()
     };
     await chrome.storage.local.set({ bindings, enabled: false, pinnedPath: "" });
+  } else if (migrated) {
+    await chrome.storage.local.set({ bindings });
   }
   return bindings;
 }
@@ -192,7 +218,7 @@ async function injectIntoOpenGeminiTabs() {
   try {
     const tabs = await chrome.tabs.query({ url: "https://gemini.google.com/*" });
     for (const tab of tabs) {
-      if (tab.id) injectIntoTab(tab.id);
+      if (tab.id && !tab.discarded) injectIntoTab(tab.id);
     }
   } catch {}
 }
@@ -223,7 +249,20 @@ async function nudgeBoundTabsIfReady() {
     const summaryStatus = loopsResp.data?.status || "IDLE";
     await updateActionVisual(summaryStatus, false, loops.length);
 
-    const bindings = await getBindings();
+    let bindings = await getBindings();
+    const nowMs = Date.now();
+    for (const [chatPath, b] of Object.entries(bindings)) {
+      if (
+        b &&
+        b.enabled &&
+        !String(b.loopId || "").trim() &&
+        b.autoAttached &&
+        b.createdAt &&
+        nowMs - b.createdAt > 180000
+      ) {
+        bindings = await updateBinding(chatPath, null);
+      }
+    }
     const enabledEntries = Object.entries(bindings).filter(([, b]) => b && b.enabled);
     if (enabledEntries.length === 0) return;
 
@@ -243,14 +282,18 @@ async function nudgeBoundTabsIfReady() {
     for (const t of tabs) {
       if (!t.id || !t.url) continue;
       try {
-        const p = new URL(t.url).pathname;
-        if (!tabByPath.has(p)) tabByPath.set(p, t.id);
+        const p = normalizeChatPath(new URL(t.url).pathname);
+        const existing = tabByPath.get(p);
+        if (!existing || (existing.discarded && !t.discarded) || (!existing.active && t.active && !t.discarded)) {
+          tabByPath.set(p, t);
+        }
       } catch {}
     }
 
     for (const [chatPath, binding] of enabledEntries) {
-      const tabId = tabByPath.get(chatPath);
-      if (!tabId) continue;
+      const tab = tabByPath.get(normalizeChatPath(chatPath));
+      if (!tab || !tab.id) continue;
+      const tabId = tab.id;
 
       const boundLoopId = String(binding.loopId || "").trim();
       let shouldNudge = false;
@@ -262,6 +305,18 @@ async function nudgeBoundTabsIfReady() {
         shouldNudge = hasUnclaimedActive;
       }
       if (!shouldNudge) continue;
+
+      // Wake Chrome-discarded background tabs (common with 3+ Gemini windows/accounts)
+      if (tab.discarded) {
+        const prev = lastReloadByTab.get(tabId) || 0;
+        if (Date.now() - prev > 60000) {
+          lastReloadByTab.set(tabId, Date.now());
+          try {
+            await chrome.tabs.reload(tabId);
+          } catch {}
+        }
+        continue;
+      }
 
       let res = await sendTabMessage(tabId, { type: "TRIGGER_TICK" });
       if (res.missingReceiver) {
@@ -468,6 +523,10 @@ chrome.tabs.onRemoved.addListener(async (tabId) => {
   }
 });
 
+chrome.tabs.onRemoved.addListener((tabId) => {
+  lastReloadByTab.delete(tabId);
+});
+
 chrome.runtime.onInstalled.addListener(() => {
   ensureAlarm();
   injectIntoOpenGeminiTabs();
@@ -487,15 +546,131 @@ chrome.alarms.onAlarm.addListener((alarm) => {
 });
 
 chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
-  if (!msg || msg.type !== "BRIDGE_REQUEST") return false;
+  if (!msg) return false;
+  if (msg.type === "UPDATE_BINDING") {
+    const targetPath = normalizeChatPath(msg.chatPath || "");
+    if (!targetPath || targetPath === "/") {
+      sendResponse({ ok: false });
+      return false;
+    }
+    runBindingOp(async () => {
+      const bindings = await getBindings();
+      if (msg.patch === null) {
+        delete bindings[targetPath];
+      } else {
+        bindings[targetPath] = { ...(bindings[targetPath] || {}), ...(msg.patch || {}) };
+      }
+      await chrome.storage.local.set({ bindings });
+      return { ok: true, bindings };
+    }).then((res) => sendResponse(res));
+    return true;
+  }
+  if (msg.type === "CLEAR_BINDINGS") {
+    const targetLoopId = String(msg.loopId || "").trim();
+    const clearAll = Boolean(msg.all);
+    runBindingOp(async () => {
+      const bindings = clearAll ? {} : await getBindings();
+      if (!clearAll && targetLoopId) {
+        for (const [p, b] of Object.entries(bindings)) {
+          if (b?.loopId === targetLoopId) delete bindings[p];
+        }
+      }
+      await chrome.storage.local.set({ bindings });
+      return { ok: true, bindings };
+    }).then((res) => sendResponse(res));
+    return true;
+  }
+  if (msg.type === "CLAIM_LOOP") {
+    const targetPath = normalizeChatPath(msg.chatPath || "");
+    const force = Boolean(msg.force);
+    const hintLoopId = String(msg.hintLoopId || "").trim();
+    runBindingOp(async () => {
+      const bindings = await getBindings();
+      const existing = targetPath ? bindings[targetPath] : null;
+      if (existing && existing.enabled && existing.loopId) {
+        return { ok: true, loopId: existing.loopId, title: existing.title || "", newlyBound: false };
+      }
+      const loopsResp = await fetchBridge("/loops", "GET");
+      if (!loopsResp.ok || loopsResp.offline) {
+        return { ok: false, offline: true, loopId: "" };
+      }
+      const loops = Array.isArray(loopsResp.data?.loops) ? loopsResp.data.loops : [];
+      if (loops.length === 0) return { ok: true, loopId: "" };
+
+      const claimedByOthers = new Set(
+        Object.entries(bindings)
+          .filter(([p, b]) => p !== targetPath && b && b.enabled && b.loopId)
+          .map(([, b]) => String(b.loopId).trim())
+      );
+
+      // 1. Deterministic match: if this chat's own messages mention a specific lp_xxxxxxxx:
+      //    - If it's in active /loops (and not claimed by another chat), bind to it.
+      //    - If it's NOT in active /loops, check /status: if it already ended (DONE/STOPPED/MAX_ITERATIONS),
+      //      do NOT fall through and steal another chat's active loop — unbind this chat cleanly!
+      let candidate = null;
+      if (hintLoopId) {
+        const direct = loops.find((l) => l.loop_id === hintLoopId) || null;
+        if (direct && !claimedByOthers.has(direct.loop_id)) {
+          candidate = direct;
+        } else if (!direct && !force) {
+          const stResp = await fetchBridge(`/status?loop_id=${encodeURIComponent(hintLoopId)}`, "GET");
+          const st = stResp.ok && stResp.data ? stResp.data.status : "";
+          if (st === "DONE" || st === "STOPPED" || st === "MAX_ITERATIONS") {
+            if (targetPath && bindings[targetPath]?.autoAttached && !bindings[targetPath]?.loopId) {
+              delete bindings[targetPath];
+              await chrome.storage.local.set({ bindings });
+            }
+            return { ok: true, loopId: "", endedLoopId: hintLoopId, endedStatus: st, newlyBound: false };
+          }
+        }
+      }
+
+      // 2. Otherwise pick an unclaimed non-BUSY loop.
+      //    For auto-attached chats (triggered by @gembridge-loop), ONLY claim loops created
+      //    inside this chat's attach window [createdAt - 15s, createdAt + 180s] so a zombie
+      //    auto-attached tab can NEVER steal a loop started later in another chat/account.
+      if (!candidate) {
+        const isAuto = Boolean(existing && existing.autoAttached && existing.createdAt);
+        const attachMs = isAuto ? Number(existing.createdAt) : 0;
+        const minCreatedMs = isAuto ? attachMs - 15000 : 0;
+        const maxCreatedMs = isAuto ? attachMs + 180000 : 0;
+        const eligible = loops.filter((l) => {
+          if (claimedByOthers.has(l.loop_id)) return false;
+          if (!force && l.status === "BUSY") return false;
+          if (isAuto && l.created_at) {
+            const cMs = Date.parse(l.created_at);
+            if (!Number.isNaN(cMs) && (cMs < minCreatedMs || cMs > maxCreatedMs)) return false;
+          }
+          return true;
+        });
+        candidate = eligible.find((l) => l.status === "ACTIVE") || eligible[0] || null;
+      }
+
+      if (candidate) {
+        if (targetPath && bindings[targetPath]?.enabled) {
+          bindings[targetPath] = {
+            ...bindings[targetPath],
+            loopId: candidate.loop_id,
+            title: candidate.title || ""
+          };
+          await chrome.storage.local.set({ bindings });
+          return { ok: true, loopId: candidate.loop_id, title: candidate.title || "", newlyBound: true };
+        }
+        return { ok: true, loopId: candidate.loop_id, title: candidate.title || "", newlyBound: false };
+      }
+      return { ok: true, loopId: force ? loops[0].loop_id : "", title: force ? loops[0].title || "" : "", newlyBound: false };
+    }).then((res) => sendResponse(res));
+    return true;
+  }
+  if (msg.type !== "BRIDGE_REQUEST") return false;
   ensureAlarm();
 
   const path = String(msg.path || "/loops");
   const method = String(msg.method || "GET").toUpperCase();
   fetchBridge(path, method, msg.body || null).then((resp) => {
-    if (!resp.ok || resp.offline) {
+    if (resp.offline) {
       updateActionVisual("OFFLINE", true, 0);
-    } else if (path === "/loops" && resp.data?.status) {
+    } else if (path === "/loops" && resp.ok && resp.data?.status) {
       const cnt = Array.isArray(resp.data.loops) ? resp.data.loops.length : 0;
       updateActionVisual(resp.data.status, false, cnt);
     }

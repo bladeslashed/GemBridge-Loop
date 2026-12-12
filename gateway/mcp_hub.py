@@ -1013,11 +1013,11 @@ class McpHub:
             args=args_val,
             env=env_val,
             cwd=cwd_val,
-            enabled=bool(obj.get("enabled", default_enabled)),
+            enabled=self._parse_bool_flag(obj.get("enabled"), default_enabled),
             mode=str(obj.get("mode") or default_mode),
-            read_only=bool(obj.get("read_only", default_read_only)),
-            keep_alive=bool(obj.get("keep_alive", False)),
-            preserve_existing_env=bool(obj.get("preserve_existing_env", True)),
+            read_only=self._parse_bool_flag(obj.get("read_only"), default_read_only),
+            keep_alive=self._parse_bool_flag(obj.get("keep_alive"), False),
+            preserve_existing_env=self._parse_bool_flag(obj.get("preserve_existing_env"), True),
             remove_env_keys=obj.get("remove_env_keys", ()),
         )
 
@@ -1066,13 +1066,30 @@ class McpHub:
             args=args_val,
             env=env_val,
             cwd=cwd_val,
-            enabled=bool(obj.get("enabled", default_enabled)),
+            enabled=self._parse_bool_flag(obj.get("enabled"), default_enabled),
             mode=str(obj.get("mode") or default_mode),
-            read_only=bool(obj.get("read_only", default_read_only)),
-            keep_alive=bool(obj.get("keep_alive", False)),
-            preserve_existing_env=bool(obj.get("preserve_existing_env", True)),
+            read_only=self._parse_bool_flag(obj.get("read_only"), default_read_only),
+            keep_alive=self._parse_bool_flag(obj.get("keep_alive"), False),
+            preserve_existing_env=self._parse_bool_flag(obj.get("preserve_existing_env"), True),
             remove_env_keys=obj.get("remove_env_keys", ()),
         )
+
+    @staticmethod
+    def _parse_bool_flag(val: Any, default: bool) -> bool:
+        if val is None:
+            return default
+        if isinstance(val, bool):
+            return val
+        if isinstance(val, (int, float)):
+            return bool(val)
+        if isinstance(val, str):
+            low = val.strip().lower()
+            if low in ("1", "true", "yes", "on"):
+                return True
+            if low in ("0", "false", "no", "off", ""):
+                return False
+            return default
+        return bool(val)
 
     def _toggle_server_core(
         self,
@@ -1090,7 +1107,7 @@ class McpHub:
             if entry is None:
                 raise KeyError(f"Unknown MCP server: {hub_name}")
             if enabled is not None:
-                entry["enabled"] = bool(enabled)
+                entry["enabled"] = self._parse_bool_flag(enabled, bool(entry.get("enabled", True)))
                 if not entry["enabled"]:
                     need_stop = True
                 else:
@@ -1104,9 +1121,9 @@ class McpHub:
                     raise ValueError(f"Invalid mode {mode!r}: must be 'direct' or 'catalog'")
                 entry["mode"] = m
             if read_only is not None:
-                entry["read_only"] = bool(read_only)
+                entry["read_only"] = self._parse_bool_flag(read_only, bool(entry.get("read_only", False)))
             if keep_alive is not None:
-                entry["keep_alive"] = bool(keep_alive)
+                entry["keep_alive"] = self._parse_bool_flag(keep_alive, bool(entry.get("keep_alive", False)))
             self._save_config_locked()
             masked = self._mask_server_entry(hub_name, entry)
         return hub_name, masked, need_stop
@@ -1443,10 +1460,13 @@ class McpHub:
         terms = [t for t in q_norm.split() if t]
         server_filter = str(server or "").strip()
         try:
-            lim = max(1, min(100, int(limit)))
+            lim = 25 if isinstance(limit, bool) else max(1, min(100, int(limit)))
         except (TypeError, ValueError):
             lim = 25
-        inc_schema = bool(include_schema)
+        if isinstance(include_schema, str):
+            inc_schema = include_schema.strip().lower() in ("1", "true", "yes", "on")
+        else:
+            inc_schema = bool(include_schema)
 
         with self._config_lock:
             # Order catalog servers first, then direct servers
@@ -1517,11 +1537,16 @@ class McpHub:
     ) -> dict[str, Any]:
         query = str(arguments.get("query") or "")
         server_filter = str(arguments.get("server") or "")
+        raw_lim = arguments.get("limit", 25)
         try:
-            limit = max(1, min(100, int(arguments.get("limit", 25))))
+            limit = 25 if isinstance(raw_lim, bool) else max(1, min(100, int(raw_lim)))
         except (TypeError, ValueError):
             limit = 25
-        include_schema = bool(arguments.get("include_schema", False))
+        raw_inc = arguments.get("include_schema", False)
+        if isinstance(raw_inc, str):
+            include_schema = raw_inc.strip().lower() in ("1", "true", "yes", "on")
+        else:
+            include_schema = bool(raw_inc)
         data = self.search_tools(
             query,
             server=server_filter,

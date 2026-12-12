@@ -13,6 +13,7 @@ Zero external dependencies (Python 3.11+ stdlib + internal gateway modules).
 from __future__ import annotations
 
 import asyncio
+import os
 from pathlib import Path
 import re
 import shlex
@@ -232,7 +233,10 @@ def compact_command_output(
     combined_parts = [p for p in (out_s.strip(), err_s.strip()) if p]
     combined = "\n".join(combined_parts)
     orig_len = len(combined)
-    cap = max(300, min(16000, int(max_chars or MAX_COMPACT_OUTPUT_CHARS)))
+    try:
+        cap = MAX_COMPACT_OUTPUT_CHARS if isinstance(max_chars, bool) else max(300, min(16000, int(max_chars or MAX_COMPACT_OUTPUT_CHARS)))
+    except (TypeError, ValueError):
+        cap = MAX_COMPACT_OUTPUT_CHARS
     fw = _detect_framework(tool, combined)
 
     if orig_len == 0:
@@ -287,7 +291,9 @@ def _try_parse_standard_verify_string(cmd: str) -> tuple[str, list[str]] | None:
     if _SHELL_META_RE.search(cmd):
         return None
     try:
-        tokens = shlex.split(cmd, posix=(True))
+        tokens = shlex.split(cmd, posix=(os.name != "nt"))
+        if os.name == "nt":
+            tokens = [t[1:-1] if len(t) >= 2 and t[0] == t[-1] and t[0] in ('"', "'") else t for t in tokens]
     except ValueError:
         return None
     if not tokens:
@@ -301,7 +307,7 @@ def _try_parse_standard_verify_string(cmd: str) -> tuple[str, list[str]] | None:
         return "python_check", ["ruff", *rest]
     if head in ("mypy", "mypy.exe"):
         return "python_check", ["mypy", *rest]
-    if head in ("python", "python3", "python.exe", "py", "py.exe") and len(rest) >= 2 and rest[0] == "-m":
+    if re.fullmatch(r"(?:python(?:3(?:\.\d+)?)?|py)(?:\.exe)?", head) and len(rest) >= 2 and rest[0] == "-m":
         mod = rest[1]
         if mod == "pytest":
             return "pytest", rest[2:]
@@ -340,7 +346,11 @@ def validate_verify_spec(
       - str: e.g. `"pytest tests/test_foo.py -q"` (shell in Power mode; allowlisted map in Standard mode)
       - dict: `{"tool": "pytest", "args": ["tests/test_foo.py", "-q"], "cwd": "."}` (works in Power & Standard)
     """
-    timeout_s = max(1, min(ctx.max_sync_timeout, int(verify_timeout_sec or 20)))
+    try:
+        raw_t = 20 if (verify_timeout_sec is None or isinstance(verify_timeout_sec, bool)) else int(verify_timeout_sec)
+    except (TypeError, ValueError):
+        raw_t = 20
+    timeout_s = max(1, min(ctx.max_sync_timeout, raw_t))
     raw_cwd = str(verify_cwd or ".").strip() or "."
     if isinstance(verify, dict) and verify.get("cwd"):
         raw_cwd = str(verify.get("cwd") or ".").strip() or "."

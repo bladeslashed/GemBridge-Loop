@@ -280,6 +280,7 @@ def _python_search_files(
                 if ctx_n > 0:
                     all_lines: list[tuple[int, str, bool]] = []
                     hit_indices: list[int] = []
+                    post_lines_remaining: int | None = None
                     for lineno, raw_ln in enumerate(fh, 1):
                         if (lineno & 255) == 0 and time.monotonic() >= deadline:
                             truncated = True
@@ -294,12 +295,23 @@ def _python_search_files(
                         if is_pem:
                             if has_end:
                                 in_pem = False
+                            if post_lines_remaining is not None:
+                                post_lines_remaining -= 1
+                                if post_lines_remaining <= 0:
+                                    break
+                            continue
+                        if post_lines_remaining is not None:
+                            post_lines_remaining -= 1
+                            if post_lines_remaining <= 0:
+                                break
                             continue
                         if regex.search(ln[:MAX_PY_SEARCH_LINE_CHARS]):
                             hit_indices.append(len(all_lines) - 1)
                             file_hits += 1
                             if file_hits >= 20:
-                                break
+                                post_lines_remaining = ctx_n
+                                if post_lines_remaining <= 0:
+                                    break
                     if not hit_indices:
                         return
                     emitted: set[int] = set()
@@ -588,7 +600,7 @@ def list_workspace_tree_bfs(
                 continue
             seen_entries.add(key)
             entries.append({"path": disp, "type": "dir" if is_dir else "file"})
-            if is_dir and d < depth and name not in skip_dirs:
+            if is_dir and d < depth and name.lower() not in skip_dirs:
                 q.append((child, d + 1))
 
     return entries, truncated or len(entries) >= 300, timed_out
@@ -766,8 +778,12 @@ def _decode_file_preserving_meta(raw: bytes) -> tuple[str, str, str, bool]:
         raise ValueError("Binary file cannot be patched")
     has_bom = raw.startswith(b"\xef\xbb\xbf")
     if has_bom:
-        decoded = raw[3:].decode("utf-8")
-        encoding = "utf-8"
+        try:
+            decoded = raw[3:].decode("utf-8")
+            encoding = "utf-8"
+        except UnicodeDecodeError:
+            decoded = raw[3:].decode("utf-8", errors="replace")
+            encoding = "utf-8"
     else:
         try:
             decoded = raw.decode("utf-8")
@@ -1339,7 +1355,7 @@ def _infer_service_from_process(proc_name: str) -> str:
     if stem in _KNOWN_PROCESS_SERVICES:
         return _KNOWN_PROCESS_SERVICES[stem]
     for key, label in _KNOWN_PROCESS_SERVICES.items():
-        if key in stem:
+        if re.search(rf"(?:^|[-_. ]){re.escape(key)}(?:$|[-_. ])", stem):
             return label
     return stem[:32]
 
@@ -1506,9 +1522,9 @@ def _spec_collect_ports(ctx: GatewayContext, eff_shell: bool) -> dict[str, Any]:
             continue
         matched_proc_id: str | None = None
         matched_label: str = ""
-        p_token = str(p)
+        p_re = re.compile(rf"(?<!\d){p}(?!\d)")
         for pr in running_procs:
-            if pr.get("status") == "running" and p_token in str(pr.get("command", "")):
+            if pr.get("status") == "running" and p_re.search(str(pr.get("command", ""))):
                 matched_proc_id = str(pr.get("proc_id") or "")
                 matched_label = str(pr.get("label") or "")
                 break

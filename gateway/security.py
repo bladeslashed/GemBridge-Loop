@@ -742,7 +742,7 @@ def resolve_workspace_path_with_root(
             resolved_probe.relative_to(ws_root)
             matched_root = ws_root
         except ValueError:
-            for alias, eroot in extra_roots.items():
+            for alias, eroot in sorted(extra_roots.items(), key=lambda kv: len(kv[1].parts), reverse=True):
                 try:
                     resolved_probe.relative_to(eroot)
                     matched_root = eroot

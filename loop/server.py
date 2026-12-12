@@ -84,6 +84,10 @@ TOOLS: list[dict[str, Any]] = [
                     "type": "string",
                     "description": "Initial persistent working notes carried across turns.",
                 },
+                "continue_prompt": {
+                    "type": "string",
+                    "description": "Optional per-loop continuation message override (supports {loop_id}; empty falls back to global default).",
+                },
             },
         },
         "annotations": {
@@ -141,6 +145,10 @@ TOOLS: list[dict[str, Any]] = [
                     "maximum": 720,
                     "description": "Optional cooldown in minutes before the next scheduled tick should resume (e.g. 30-60 while a long training run executes).",
                 },
+                "continue_prompt": {
+                    "type": "string",
+                    "description": "Optional per-loop continuation message override (omit to keep current; pass empty string to reset to global default).",
+                },
             },
         },
         "annotations": {
@@ -154,8 +162,10 @@ TOOLS: list[dict[str, Any]] = [
     {
         "name": "status",
         "description": (
-            "Inspect the active loop (or a specific loop_id), including goal/instructions, remaining_criteria, "
-            "last_summary, next_step, scratchpad, and recent_history. Call this at the start of every Scheduled Task turn."
+            "Inspect an existing active loop (or a specific loop_id), including goal/instructions, remaining_criteria, "
+            "last_summary, next_step, scratchpad, and recent_history. Call this ONLY when resuming/checking an existing loop "
+            "(always pass loop_id if provided). When the user starts a NEW task in a chat, call loop__start directly instead "
+            "of calling status() so you never hijack another chat's active loop."
         ),
         "inputSchema": {
             "type": "object",
@@ -412,7 +422,20 @@ def _error_response(req_id: Any, code: int, message: str) -> dict[str, Any]:
 
 def _int_arg(args: dict[str, Any], key: str, default: int) -> int:
     val = args.get(key)
-    return default if (val is None or val == "") else int(val)
+    if val is None or val == "":
+        return default
+    if isinstance(val, bool):
+        raise ValueError(f"'{key}' must be an integer, not boolean")
+    return int(val)
+
+
+def _opt_int_arg(args: dict[str, Any], key: str) -> int | None:
+    val = args.get(key)
+    if val is None or val == "":
+        return None
+    if isinstance(val, bool):
+        raise ValueError(f"'{key}' must be an integer, not boolean")
+    return int(val)
 
 
 def _bool_arg(args: dict[str, Any], key: str, default: bool) -> bool:
@@ -428,45 +451,47 @@ def _handle_tool_call(store: LoopStore, swarm_store: SwarmStore, name: str, args
     try:
         if name == "start":
             data = store.start_loop(
-                mode=args.get("mode", "goal"),
-                title=args.get("title", ""),
-                goal=args.get("goal", ""),
-                instructions=args.get("instructions", ""),
+                mode=args.get("mode") or "goal",
+                title=args.get("title") or "",
+                goal=args.get("goal") or "",
+                instructions=args.get("instructions") or "",
                 criteria=args.get("criteria"),
-                verify_cmd=args.get("verify_cmd", ""),
-                verify_timeout_sec=int(args.get("verify_timeout_sec", 60)),
-                cwd=args.get("cwd", ""),
-                max_iterations=args.get("max_iterations"),
-                scratchpad=args.get("scratchpad", ""),
+                verify_cmd=args.get("verify_cmd") or "",
+                verify_timeout_sec=_int_arg(args, "verify_timeout_sec", 60),
+                cwd=args.get("cwd") or "",
+                max_iterations=_opt_int_arg(args, "max_iterations"),
+                scratchpad=args.get("scratchpad") or "",
+                continue_prompt=args.get("continue_prompt") or "",
             )
         elif name == "checkpoint":
             data = store.checkpoint_loop(
                 loop_id=args.get("loop_id"),
-                summary=args.get("summary", ""),
+                summary=args.get("summary") or "",
                 completed_criteria=args.get("completed_criteria"),
-                next_step=args.get("next_step", ""),
+                next_step=args.get("next_step") or "",
                 scratchpad=args.get("scratchpad"),
-                run_verify=bool(args.get("run_verify", True)),
-                mark_goal_done=bool(args.get("mark_goal_done", False)),
-                sleep_minutes=int(args.get("sleep_minutes", 0)),
+                run_verify=_bool_arg(args, "run_verify", True),
+                mark_goal_done=_bool_arg(args, "mark_goal_done", False),
+                sleep_minutes=_int_arg(args, "sleep_minutes", 0),
+                continue_prompt=args.get("continue_prompt") if "continue_prompt" in args else None,
             )
         elif name == "status":
             data = store.get_status(
                 loop_id=args.get("loop_id"),
-                claim_lease_sec=int(args.get("claim_lease_sec", 600)),
+                claim_lease_sec=_int_arg(args, "claim_lease_sec", 600),
             )
         elif name == "stop":
-            if args.get("stop_all"):
-                data = store.stop_all(reason=args.get("reason", "Stopped by user"))
+            if _bool_arg(args, "stop_all", False):
+                data = store.stop_all(reason=args.get("reason") or "Stopped by user")
             else:
                 data = store.stop_loop(
                     loop_id=args.get("loop_id"),
-                    reason=args.get("reason", "Stopped by user"),
+                    reason=args.get("reason") or "Stopped by user",
                 )
         elif name == "list":
             data = store.list_loops(
                 status=args.get("status"),
-                limit=int(args.get("limit", 20)),
+                limit=_int_arg(args, "limit", 20),
             )
         elif name == "swarm_create":
             data = swarm_store.create_swarm(
@@ -567,10 +592,21 @@ def main() -> None:
         except json.JSONDecodeError as exc:
             _write_message(_error_response(None, -32700, f"Parse error: {exc}"))
             continue
+        if not isinstance(req, dict):
+            _write_message(_error_response(None, -32600, "Invalid Request: expected JSON object"))
+            continue
 
         req_id = req.get("id")
         method = req.get("method", "")
-        params = req.get("params") or {}
+        raw_params = req.get("params")
+        if raw_params is None:
+            params: dict[str, Any] = {}
+        elif isinstance(raw_params, dict):
+            params = raw_params
+        else:
+            if req_id is not None:
+                _write_message(_error_response(req_id, -32602, "params must be an object"))
+            continue
 
         # Notifications have no id and require no response
         if req_id is None and method.startswith("notifications/"):

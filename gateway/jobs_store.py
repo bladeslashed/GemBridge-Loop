@@ -216,9 +216,11 @@ def _run_job_worker(
             buf.extend(chunk)
             if len(buf) > max_live_buf:
                 buf_state["overflow"] = True
-                keep_head = max_live_buf // 3
-                keep_tail = max_live_buf - keep_head
-                trimmed = bytes(buf[:keep_head]) + b"\n... [live buffer truncated] ...\n" + bytes(buf[-keep_tail:])
+                marker = b"\n... [live buffer truncated] ...\n"
+                usable = max(0, max_live_buf - len(marker))
+                keep_head = usable // 3
+                keep_tail = usable - keep_head
+                trimmed = (bytes(buf[:keep_head]) + marker + (bytes(buf[-keep_tail:]) if keep_tail else b""))
                 buf[:] = trimmed
 
         def _drain_stream(stream: Any, target_buf: bytearray) -> None:
@@ -339,7 +341,7 @@ async def _ui_get_job_output(ctx: GatewayContext, job_id: str) -> dict[str, Any]
     row["truncated"] = bool(row.get("truncated"))
     row["running_live"] = row["status"] in ("queued", "running")
     if row.get("started_at"):
-        row["elapsed_sec"] = round((row["finished_at"] or time.time()) - row["started_at"], 2)
+        row["elapsed_sec"] = round(max(0.0, (row["finished_at"] or time.time()) - row["started_at"]), 2)
     return {"ok": True, "job": row}
 
 

@@ -24,6 +24,14 @@ DEFAULT_CONTINUE_PROMPT = "Use @gembridge-loop and @Gembridge to continue my act
 DEFAULT_TARGETED_PROMPT = "Use @gembridge-loop and @Gembridge to continue loop {loop_id}."
 
 
+def _as_bool(val: Any, default: bool = False) -> bool:
+    if val is None or val == "":
+        return default
+    if isinstance(val, str):
+        return val.strip().lower() in ("1", "true", "yes", "on")
+    return bool(val)
+
+
 def format_continue_prompt(custom_prompt: str, loop_id: str, targeted: bool) -> str:
     base = (custom_prompt or "").strip()
     lid = (loop_id or "").strip()
@@ -62,15 +70,18 @@ class BridgeHandler(BaseHTTPRequestHandler):
         listed = self.store.list_loops(status="ACTIVE", limit=50)
         loops_out: list[dict[str, Any]] = []
         has_active = False
-        has_waiting = False
+        has_busy = False
+        has_sleeping = False
         for item in listed.get("loops", []):
             lid = item["loop_id"]
             st = self.store.get_status(loop_id=lid, claim_lease_sec=0)
             live_status = st.get("status", "ACTIVE")
             if live_status == "ACTIVE":
                 has_active = True
-            elif live_status in ("SLEEPING", "BUSY"):
-                has_waiting = True
+            elif live_status == "BUSY":
+                has_busy = True
+            elif live_status == "SLEEPING":
+                has_sleeping = True
             loops_out.append(
                 {
                     "loop_id": lid,
@@ -81,10 +92,19 @@ class BridgeHandler(BaseHTTPRequestHandler):
                     "max_iterations": st.get("max_iterations", item.get("max_iterations", 0)),
                     "sleep_until": st.get("sleep_until", ""),
                     "locked_until": st.get("locked_until", ""),
+                    "continue_prompt": st.get("continue_prompt", ""),
+                    "created_at": st.get("created_at", item.get("created_at", "")),
                     "updated_at": st.get("updated_at", item.get("updated_at", "")),
                 }
             )
-        summary_status = "ACTIVE" if has_active else ("SLEEPING" if has_waiting else "IDLE")
+        if has_active:
+            summary_status = "ACTIVE"
+        elif has_busy:
+            summary_status = "BUSY"
+        elif has_sleeping:
+            summary_status = "SLEEPING"
+        else:
+            summary_status = "IDLE"
         return {
             "ok": True,
             "count": len(loops_out),
@@ -150,7 +170,10 @@ class BridgeHandler(BaseHTTPRequestHandler):
     def do_POST(self) -> None:
         parsed = urlsplit(self.path)
         route = parsed.path
-        length = int(self.headers.get("Content-Length") or 0)
+        try:
+            length = max(0, int(self.headers.get("Content-Length") or 0))
+        except ValueError:
+            length = 0
         body: dict[str, Any] = {}
         if length > 0:
             try:
@@ -161,13 +184,22 @@ class BridgeHandler(BaseHTTPRequestHandler):
 
         if route == "/next":
             req_loop_id = str(body.get("loop_id") or "").strip() or None
+            force_wake = _as_bool(body.get("force"), False)
             # Peek without claiming lease (the agent itself claims lease on loop__status)
             st = self.store.get_status(loop_id=req_loop_id, claim_lease_sec=0)
             status = st.get("status", "IDLE")
             actual_loop_id = str(st.get("loop_id") or req_loop_id or "")
+            if force_wake and status in ("SLEEPING", "BUSY") and actual_loop_id:
+                self.store.clear_sleep(loop_id=actual_loop_id)
+                st = self.store.get_status(loop_id=actual_loop_id, claim_lease_sec=0)
+                status = st.get("status", "IDLE")
             if status == "ACTIVE":
+                loop_prompt = str(st.get("continue_prompt") or "").strip()
+                global_prompt = str(body.get("prompt") or "").strip()
+                effective_template = loop_prompt or global_prompt
+                prompt_source = "loop" if loop_prompt else ("global" if global_prompt else "default")
                 prompt = format_continue_prompt(
-                    str(body.get("prompt") or ""),
+                    effective_template,
                     actual_loop_id,
                     targeted=bool(req_loop_id),
                 )
@@ -183,6 +215,8 @@ class BridgeHandler(BaseHTTPRequestHandler):
                         "iteration": st.get("iteration", 0),
                         "max_iterations": st.get("max_iterations", 0),
                         "prompt": prompt,
+                        "prompt_source": prompt_source,
+                        "continue_prompt": loop_prompt,
                     },
                 )
             else:
@@ -201,10 +235,30 @@ class BridgeHandler(BaseHTTPRequestHandler):
                 )
             return
 
+        if route == "/sleep":
+            req_loop_id = str(body.get("loop_id") or "").strip() or None
+            try:
+                raw_mins = body.get("sleep_minutes")
+                mins = 15 if raw_mins in (None, "") else int(raw_mins)
+            except (TypeError, ValueError):
+                mins = 15
+            reason = str(body.get("reason") or "Rate-limit / quota cooldown")
+            res = self.store.sleep_loop(loop_id=req_loop_id, sleep_minutes=mins, reason=reason)
+            self._send_json(200, res)
+            return
+
+        if route == "/prompt":
+            req_loop_id = str(body.get("loop_id") or "").strip() or None
+            raw_prompt = body.get("continue_prompt") if "continue_prompt" in body else body.get("prompt", "")
+            prompt_val = "" if raw_prompt is None else str(raw_prompt)
+            res = self.store.set_continue_prompt(loop_id=req_loop_id, continue_prompt=prompt_val)
+            self._send_json(200 if res.get("ok") else 404, res)
+            return
+
         if route == "/stop":
             reason = str(body.get("reason") or "Stopped from Chrome extension")
             req_loop_id = str(body.get("loop_id") or "").strip() or None
-            stop_all = self._as_bool(body.get("stop_all"), False)
+            stop_all = _as_bool(body.get("stop_all"), False)
             if req_loop_id and not stop_all:
                 res = self.store.stop_loop(loop_id=req_loop_id, reason=reason)
             else:

@@ -242,7 +242,11 @@ def _result_response(res: Any, *, default_error_status: int = 400) -> JSONRespon
         out = dict(res)
         explicit_status = out.pop("status_code", None)
         ok = bool(out.setdefault("ok", True))
-        status = int(explicit_status) if isinstance(explicit_status, int) else (200 if ok else default_error_status)
+        status = (
+            int(explicit_status)
+            if isinstance(explicit_status, int) and not isinstance(explicit_status, bool)
+            else (200 if ok else default_error_status)
+        )
         return JSONResponse(out, status_code=status, headers=_NO_STORE)
     return JSONResponse({"ok": True, "result": res}, status_code=200, headers=_NO_STORE)
 
@@ -334,7 +338,13 @@ def build_local_ui_routes(
         body, err = await _read_json_object(request)
         if err is not None:
             return err
-        paused = bool((body or {}).get("paused", False))
+        raw_paused = (body or {}).get("paused", False)
+        if isinstance(raw_paused, bool):
+            paused = raw_paused
+        elif isinstance(raw_paused, str):
+            paused = raw_paused.strip().lower() in {"1", "true", "yes", "on"}
+        else:
+            paused = bool(raw_paused)
         cur = await _invoke_cb(set_writes_paused, paused)
         audit_event("127.0.0.1", "POST", "/_local/api/pause", 200, {"writes_paused": bool(cur)})
         return JSONResponse({"ok": True, "writes_paused": bool(cur)}, headers=_NO_STORE)
@@ -544,7 +554,7 @@ def build_local_ui_routes(
                 and isinstance(res, dict)
                 and res.get("ok", True)
                 and isinstance(res.get("servers"), list)
-                and (req_mode == "catalog" or req_ro is True)
+                and (req_mode in ("direct", "catalog") or isinstance(req_ro, bool))
             ):
                 patch: dict[str, Any] = {}
                 if req_mode in ("direct", "catalog"):

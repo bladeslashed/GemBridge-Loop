@@ -24,6 +24,7 @@ from typing import Any
 
 DEFAULT_DB_PATH = Path(__file__).resolve().parent / "loops.db"
 MAX_VERIFY_OUTPUT_CHARS = 4000
+MAX_CONTINUE_PROMPT_CHARS = 4000
 MAX_HISTORY_RETURNED = 8
 
 
@@ -103,6 +104,7 @@ class LoopStore:
                     stop_reason TEXT NOT NULL DEFAULT '',
                     locked_until TEXT NOT NULL DEFAULT '',
                     sleep_until TEXT NOT NULL DEFAULT '',
+                    continue_prompt TEXT NOT NULL DEFAULT '',
                     created_at TEXT NOT NULL,
                     updated_at TEXT NOT NULL
                 );
@@ -124,17 +126,19 @@ class LoopStore:
                     ON loop_history(loop_id, iteration DESC);
                 """
             )
-            for col in ("locked_until", "sleep_until"):
+            for col in ("locked_until", "sleep_until", "continue_prompt"):
                 try:
                     conn.execute(f"ALTER TABLE loops ADD COLUMN {col} TEXT NOT NULL DEFAULT ''")
                 except sqlite3.OperationalError:
                     pass
 
     @staticmethod
-    def _normalize_criteria(criteria: list[Any] | None) -> list[dict[str, Any]]:
+    def _normalize_criteria(criteria: list[Any] | str | None) -> list[dict[str, Any]]:
         out: list[dict[str, Any]] = []
         if not criteria:
             return out
+        if isinstance(criteria, str):
+            criteria = [criteria]
         for item in criteria:
             if isinstance(item, str) and item.strip():
                 out.append({"text": item.strip(), "done": False})
@@ -209,6 +213,7 @@ class LoopStore:
             "stop_reason": row["stop_reason"],
             "locked_until": row["locked_until"] if "locked_until" in row.keys() else "",
             "sleep_until": row["sleep_until"] if "sleep_until" in row.keys() else "",
+            "continue_prompt": row["continue_prompt"] if "continue_prompt" in row.keys() else "",
             "created_at": row["created_at"],
             "updated_at": row["updated_at"],
         }
@@ -252,6 +257,7 @@ class LoopStore:
         cwd: str = "",
         max_iterations: int | None = None,
         scratchpad: str = "",
+        continue_prompt: str = "",
     ) -> dict[str, Any]:
         mode_clean = (mode or "goal").strip().lower()
         if mode_clean not in ("goal", "open"):
@@ -281,8 +287,8 @@ class LoopStore:
                     id, mode, title, goal, instructions, criteria_json,
                     verify_cmd, verify_timeout_sec, cwd, status, iteration,
                     max_iterations, last_summary, next_step, scratchpad,
-                    created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'ACTIVE', 0, ?, '', '', ?, ?, ?)
+                    continue_prompt, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'ACTIVE', 0, ?, '', '', ?, ?, ?, ?)
                 """,
                 (
                     loop_id,
@@ -292,10 +298,11 @@ class LoopStore:
                     (instructions or "").strip(),
                     json.dumps(norm_criteria),
                     (verify_cmd or "").strip(),
-                    max(1, min(int(verify_timeout_sec), 180)),
+                    max(1, min(int(60 if verify_timeout_sec in (None, "") else verify_timeout_sec), 180)),
                     cwd_clean,
                     max_iter,
                     (scratchpad or "").strip(),
+                    (continue_prompt or "").replace("\x00", "").strip()[:MAX_CONTINUE_PROMPT_CHARS],
                     now,
                     now,
                 ),
@@ -327,9 +334,44 @@ class LoopStore:
         run_verify: bool = True,
         mark_goal_done: bool = False,
         sleep_minutes: int = 0,
+        continue_prompt: str | None = None,
     ) -> dict[str, Any]:
+        # Phase 1: Read current loop row in a short transaction so we never hold a
+        # SQLite read snapshot open across a slow verify_cmd subprocess (which would
+        # trigger SQLITE_BUSY_SNAPSHOT when another loop writes concurrently).
         with self._connect() as conn:
             row = self._resolve_loop_row(conn, loop_id, active_only=False)
+            if row is None:
+                return {
+                    "ok": False,
+                    "status": "NOT_FOUND",
+                    "directive": "No matching loop found. Call list or start a new loop first.",
+                }
+            if row["status"] != "ACTIVE":
+                data = self._row_to_dict(row, history=self._fetch_history(conn, row["id"]))
+                data["ok"] = True
+                data["directive"] = (
+                    f"Loop '{row['id']}' is already {row['status']}"
+                    + (f" ({row['stop_reason']})" if row["stop_reason"] else "")
+                    + ". Stop looping, report the current state to the user, and mark any recurring Scheduled Task completed."
+                )
+                return data
+            resolved_id = row["id"]
+            verify_cmd = row["verify_cmd"]
+            verify_cwd = row["cwd"]
+            verify_timeout = int(row["verify_timeout_sec"])
+
+        ran_verify = bool(verify_cmd and run_verify)
+        ran_verify_exit: int | None = None
+        ran_verify_output: str = ""
+        if ran_verify:
+            ran_verify_exit, ran_verify_output = self._run_verify(
+                verify_cmd, verify_cwd, verify_timeout
+            )
+
+        # Phase 2: Re-read fresh row and commit atomically
+        with self._connect() as conn:
+            row = conn.execute("SELECT * FROM loops WHERE id = ?", (resolved_id,)).fetchone()
             if row is None:
                 return {
                     "ok": False,
@@ -349,6 +391,8 @@ class LoopStore:
                 return data
 
             criteria = json.loads(row["criteria_json"] or "[]")
+            if isinstance(completed_criteria, str):
+                completed_criteria = [completed_criteria]
             if completed_criteria and row["mode"] == "goal":
                 done_set = {c.strip().lower() for c in completed_criteria if isinstance(c, str) and c.strip()}
                 for item in criteria:
@@ -356,15 +400,18 @@ class LoopStore:
                         item["done"] = True
 
             new_iter = int(row["iteration"]) + 1
-            verify_exit_code: int | None = row["last_verify_exit_code"]
-            verify_output: str = row["last_verify_output"]
-
-            if row["verify_cmd"] and run_verify:
-                verify_exit_code, verify_output = self._run_verify(
-                    row["verify_cmd"], row["cwd"], int(row["verify_timeout_sec"])
-                )
+            verify_exit_code: int | None = ran_verify_exit if ran_verify else row["last_verify_exit_code"]
+            verify_output: str = ran_verify_output if ran_verify else row["last_verify_output"]
+            hist_verify_exit: int | None = ran_verify_exit if ran_verify else None
+            hist_verify_output: str = ran_verify_output if ran_verify else ""
 
             new_scratchpad = row["scratchpad"] if scratchpad is None else scratchpad
+            cur_prompt = row["continue_prompt"] if "continue_prompt" in row.keys() else ""
+            new_continue_prompt = (
+                cur_prompt
+                if continue_prompt is None
+                else str(continue_prompt).replace("\x00", "").strip()[:MAX_CONTINUE_PROMPT_CHARS]
+            )
             summary_clean = (summary or "").strip()
             next_step_clean = (next_step or "").strip()
             now = _utc_now()
@@ -378,7 +425,7 @@ class LoopStore:
 
             if mode == "goal":
                 remaining = [c["text"] for c in criteria if not c.get("done")]
-                verify_ok = (not row["verify_cmd"]) or (verify_exit_code == 0)
+                verify_ok = (not row["verify_cmd"]) or (ran_verify and verify_exit_code == 0)
                 criteria_ok = len(remaining) == 0
                 # If no criteria AND no verify_cmd were provided, require explicit mark_goal_done=True
                 implicit_done = bool(criteria or row["verify_cmd"]) and criteria_ok and verify_ok
@@ -402,7 +449,9 @@ class LoopStore:
                     reasons: list[str] = []
                     if remaining:
                         reasons.append(f"{len(remaining)} criteria remaining")
-                    if row["verify_cmd"] and verify_exit_code != 0:
+                    if row["verify_cmd"] and not ran_verify:
+                        reasons.append("verify_cmd skipped (run_verify=false)")
+                    elif row["verify_cmd"] and verify_exit_code != 0:
                         reasons.append(f"verify_cmd exited {verify_exit_code}")
                     if not criteria and not row["verify_cmd"] and not mark_goal_done:
                         reasons.append("mark_goal_done not yet set to true")
@@ -452,6 +501,7 @@ class LoopStore:
                     stop_reason = ?,
                     locked_until = '',
                     sleep_until = ?,
+                    continue_prompt = ?,
                     updated_at = ?
                 WHERE id = ?
                 """,
@@ -466,6 +516,7 @@ class LoopStore:
                     verify_output,
                     stop_reason,
                     sleep_until,
+                    new_continue_prompt,
                     now,
                     row["id"],
                 ),
@@ -482,8 +533,8 @@ class LoopStore:
                     new_iter,
                     summary_clean,
                     next_step_clean,
-                    verify_exit_code,
-                    verify_output,
+                    hist_verify_exit,
+                    hist_verify_output,
                     now,
                 ),
             )
@@ -542,11 +593,38 @@ class LoopStore:
 
                 lease_sec = max(0, min(int(claim_lease_sec or 0), 3600))
                 if lease_sec > 0:
+                    now_ts = _utc_now()
                     new_lock = _utc_after(lease_sec)
-                    conn.execute(
-                        "UPDATE loops SET locked_until = ?, sleep_until = '' WHERE id = ?",
-                        (new_lock, row["id"]),
+                    cur = conn.execute(
+                        """
+                        UPDATE loops
+                        SET locked_until = ?, sleep_until = ''
+                        WHERE id = ?
+                          AND status = 'ACTIVE'
+                          AND (locked_until = '' OR locked_until <= ?)
+                          AND (sleep_until = '' OR sleep_until <= ?)
+                        """,
+                        (new_lock, row["id"], now_ts, now_ts),
                     )
+                    if cur.rowcount == 0:
+                        fresh = conn.execute("SELECT locked_until, sleep_until FROM loops WHERE id = ?", (row["id"],)).fetchone()
+                        if fresh and _is_future(fresh["sleep_until"]):
+                            data["status"] = "SLEEPING"
+                            data["sleep_until"] = fresh["sleep_until"]
+                            data["loop_status"] = "ACTIVE"
+                            data["directive"] = (
+                                f"Loop '{row['id']}' is sleeping until {fresh['sleep_until']}. "
+                                "Do nothing and end your turn cleanly."
+                            )
+                            return data
+                        data["status"] = "BUSY"
+                        data["locked_until"] = fresh["locked_until"] if fresh else locked_until
+                        data["loop_status"] = "ACTIVE"
+                        data["directive"] = (
+                            f"Loop '{row['id']}' is currently leased by another active run until {data['locked_until']}. "
+                            "Do nothing and end your turn cleanly to avoid overlapping edits."
+                        )
+                        return data
                     data["locked_until"] = new_lock
                     data["sleep_until"] = ""
 
@@ -565,6 +643,63 @@ class LoopStore:
                     f"Loop '{row['id']}' is {row['status']}. Do not continue working on it."
                 )
             return data
+
+    def sleep_loop(
+        self,
+        *,
+        loop_id: str | None = None,
+        sleep_minutes: int = 15,
+        reason: str = "",
+    ) -> dict[str, Any]:
+        mins = max(1, min(int(15 if sleep_minutes is None else sleep_minutes), 720))
+        now = _utc_now()
+        until = _utc_after(mins * 60)
+        with self._connect() as conn:
+            row = self._resolve_loop_row(conn, loop_id, active_only=(loop_id is None))
+            if row is None or row["status"] != "ACTIVE":
+                return {"ok": False, "status": row["status"] if row else "NOT_FOUND"}
+            conn.execute(
+                "UPDATE loops SET sleep_until = ?, locked_until = '', updated_at = ? WHERE id = ?",
+                (until, now, row["id"]),
+            )
+            updated = conn.execute("SELECT * FROM loops WHERE id = ?", (row["id"],)).fetchone()
+        data = self._row_to_dict(updated)
+        data["ok"] = True
+        data["status"] = "SLEEPING"
+        data["sleep_minutes"] = mins
+        data["sleep_reason"] = (reason or "").strip()
+        return data
+
+    def set_continue_prompt(self, *, loop_id: str | None = None, continue_prompt: str = "") -> dict[str, Any]:
+        now = _utc_now()
+        prompt_clean = str(continue_prompt or "").replace("\x00", "").strip()[:MAX_CONTINUE_PROMPT_CHARS]
+        with self._connect() as conn:
+            row = self._resolve_loop_row(conn, loop_id, active_only=(loop_id is None))
+            if row is None:
+                return {"ok": False, "status": "NOT_FOUND", "error": "No matching loop found."}
+            conn.execute(
+                "UPDATE loops SET continue_prompt = ?, updated_at = ? WHERE id = ?",
+                (prompt_clean, now, row["id"]),
+            )
+            updated = conn.execute("SELECT * FROM loops WHERE id = ?", (row["id"],)).fetchone()
+        data = self._row_to_dict(updated)
+        data["ok"] = True
+        return data
+
+    def clear_sleep(self, *, loop_id: str | None = None) -> dict[str, Any]:
+        now = _utc_now()
+        with self._connect() as conn:
+            row = self._resolve_loop_row(conn, loop_id, active_only=(loop_id is None))
+            if row is None:
+                return {"ok": False, "status": "NOT_FOUND"}
+            conn.execute(
+                "UPDATE loops SET sleep_until = '', locked_until = '', updated_at = ? WHERE id = ?",
+                (now, row["id"]),
+            )
+            updated = conn.execute("SELECT * FROM loops WHERE id = ?", (row["id"],)).fetchone()
+        data = self._row_to_dict(updated)
+        data["ok"] = True
+        return data
 
     def stop_loop(self, *, loop_id: str | None = None, reason: str = "Stopped by user") -> dict[str, Any]:
         now = _utc_now()

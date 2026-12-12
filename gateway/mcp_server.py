@@ -1171,7 +1171,9 @@ def build_mcp_and_oauth_routes(
                 if "stderr_offset" in arguments:
                     qp["stderr_offset"] = arguments["stderr_offset"]
                 if "compact" in arguments:
-                    qp["compact"] = "1" if arguments["compact"] else "0"
+                    raw_c = arguments["compact"]
+                    c_bool = raw_c.strip().lower() in ("1", "true", "yes", "on") if isinstance(raw_c, str) else bool(raw_c)
+                    qp["compact"] = "1" if c_bool else "0"
                 if "max_compact_chars" in arguments:
                     qp["max_compact_chars"] = arguments["max_compact_chars"]
                 st, data = await _dispatch_internal(orig_request, "jobs_get", "GET", f"/jobs/{jid}", path_params={"job_id": jid}, query_params=qp)
@@ -1191,7 +1193,11 @@ def build_mcp_and_oauth_routes(
             if act == "list":
                 if "checkpoints_list" not in handlers:
                     return _tool_err({"ok": False, "error": "checkpoints_list handler not registered"})
-                lim = max(1, min(100, int(arguments.get("limit", 20) or 20)))
+                raw_lim = arguments.get("limit", 20)
+                try:
+                    lim = 20 if (raw_lim is None or isinstance(raw_lim, bool)) else max(1, min(100, int(raw_lim)))
+                except (TypeError, ValueError):
+                    lim = 20
                 st, data = await _dispatch_internal(orig_request, "checkpoints_list", "GET", "/v1/checkpoints", query_params={"limit": lim})
             elif act == "diff":
                 if "checkpoints_diff" not in handlers:
@@ -1219,7 +1225,12 @@ def build_mcp_and_oauth_routes(
             if mcp_hub is not None:
                 call_args = dict(arguments)
                 if name == "mcp_hub_search" and "include_schema" in call_args:
-                    call_args["include_schema"] = bool(call_args["include_schema"])
+                    raw_inc = call_args["include_schema"]
+                    call_args["include_schema"] = (
+                        raw_inc.strip().lower() in ("1", "true", "yes", "on")
+                        if isinstance(raw_inc, str)
+                        else bool(raw_inc)
+                    )
                 bridge_fn = getattr(mcp_hub, "handle_meta_or_bridged_call", None)
                 if callable(bridge_fn):
                     res = bridge_fn(name, call_args, read_only=eff_ro, writes_paused=eff_paused)
@@ -1238,12 +1249,23 @@ def build_mcp_and_oauth_routes(
                 elif name == "mcp_hub_search":
                     search_fn = getattr(mcp_hub, "search_tools", None)
                     if callable(search_fn):
+                        raw_lim = call_args.get("limit", 25)
+                        try:
+                            lim_s = 25 if (raw_lim is None or isinstance(raw_lim, bool)) else max(1, min(100, int(raw_lim)))
+                        except (TypeError, ValueError):
+                            lim_s = 25
+                        raw_inc = call_args.get("include_schema", False)
+                        inc_s = (
+                            raw_inc.strip().lower() in ("1", "true", "yes", "on")
+                            if isinstance(raw_inc, str)
+                            else bool(raw_inc)
+                        )
                         sres = search_fn(
                             query=str(call_args.get("query") or ""),
                             server=str(call_args.get("server") or ""),
-                            limit=int(call_args.get("limit", 25) or 25),
+                            limit=lim_s,
                             read_only=eff_ro,
-                            include_schema=bool(call_args.get("include_schema", False)),
+                            include_schema=inc_s,
                         )
                         if inspect.isawaitable(sres):
                             sres = await sres
