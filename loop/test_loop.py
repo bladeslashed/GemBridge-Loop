@@ -474,6 +474,88 @@ def test_per_loop_continue_prompt_and_precedence() -> None:
         assert json.loads(cp_clr["content"][0]["text"])["continue_prompt"] == ""
 
 
+def test_timezone_parsing_and_corrupt_lease_recovery() -> None:
+    from datetime import datetime, timedelta, timezone
+    from loop_store import _is_future, _parse_iso, _to_local_iso
+
+    future_z = (datetime.now(timezone.utc) + timedelta(minutes=10)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    past_z = (datetime.now(timezone.utc) - timedelta(minutes=10)).strftime("%Y-%m-%dT%H:%M:%Sz")
+    assert _parse_iso(f"  {future_z}  ") is not None
+    assert _is_future(f"  {future_z}  ") is True
+    assert _is_future(f" {past_z} ") is False
+    assert _parse_iso(None) is None
+    assert _to_local_iso(f" {future_z} ") != ""
+
+    with tempfile.TemporaryDirectory() as tmp:
+        store = LoopStore(Path(tmp) / "corrupt.db")
+        lid = store.start_loop(mode="open", title="Corrupt Lease Recovery", cwd=tmp)["loop_id"]
+        # Inject corrupted non-ISO timestamps into locked_until & sleep_until
+        with store._connect(immediate=True) as conn:
+            conn.execute(
+                "UPDATE loops SET locked_until = 'not-a-timestamp', sleep_until = 'bad-ts' WHERE id = ?",
+                (lid,),
+            )
+        # Claiming a lease must succeed instead of permanently deadlocking on SQLite datetime() IS NULL
+        st = store.get_status(loop_id=lid, claim_lease_sec=300)
+        assert st["status"] == "ACTIVE", f"Expected ACTIVE after corrupt lease recovery, got {st}"
+        assert st["locked_until"] and _is_future(st["locked_until"])
+
+
+def test_bridge_malformed_json_and_error_handling() -> None:
+    from http.server import ThreadingHTTPServer
+    import threading
+    import urllib.error
+    import urllib.request
+    from bridge_server import BridgeHandler
+    from swarm_store import SwarmStore
+
+    with tempfile.TemporaryDirectory() as tmp:
+        db = Path(tmp) / "bridge_err.db"
+        store = LoopStore(db)
+        swarm_store = SwarmStore(db)
+        lid = store.start_loop(mode="open", title="Must Survive Bad Stop", cwd=tmp)["loop_id"]
+
+        class TestHandler(BridgeHandler):
+            pass
+
+        TestHandler.store = store
+        TestHandler.swarm_store = swarm_store
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), TestHandler)
+        port = srv.server_address[1]
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            def raw_post(path: str, payload_bytes: bytes) -> tuple[int, dict]:
+                r = urllib.request.Request(
+                    f"http://127.0.0.1:{port}{path}",
+                    data=payload_bytes,
+                    method="POST",
+                    headers={"Content-Type": "application/json"},
+                )
+                try:
+                    with urllib.request.urlopen(r, timeout=5) as resp:
+                        return resp.status, json.loads(resp.read().decode("utf-8"))
+                except urllib.error.HTTPError as err:
+                    return err.code, json.loads(err.read().decode("utf-8"))
+
+            # Malformed JSON on /stop must return 400 and NOT stop active loops
+            code, body = raw_post("/stop", b'{"loop_id": "broken')
+            assert code == 400 and body["ok"] is False
+            assert store.get_status(loop_id=lid, claim_lease_sec=0)["status"] == "ACTIVE"
+
+            # Non-object JSON on /stop must return 400 and NOT stop active loops
+            code2, body2 = raw_post("/stop", b"[1, 2, 3]")
+            assert code2 == 400 and body2["ok"] is False
+            assert store.get_status(loop_id=lid, claim_lease_sec=0)["status"] == "ACTIVE"
+
+            # Oversized body (> 64 KiB) must return 413
+            code3, body3 = raw_post("/next", b"{" + b" " * 70000 + b"}")
+            assert code3 == 413 and body3["ok"] is False
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+
 if __name__ == "__main__":
     test_goal_mode_and_resume()
     test_open_mode_unlimited_and_stop()
@@ -484,4 +566,6 @@ if __name__ == "__main__":
     test_run_verify_false_blocks_stale_done()
     test_string_coercion_and_concurrent_verify()
     test_per_loop_continue_prompt_and_precedence()
+    test_timezone_parsing_and_corrupt_lease_recovery()
+    test_bridge_malformed_json_and_error_handling()
     print("ALL TESTS PASSED")

@@ -182,11 +182,18 @@ let activeTab = "board";
 let selectedSwarmId = "";
 let state = null;
 let replayLimit = null;
+let isScrubbing = false;
+let pollInFlight = false;
 
 function esc(s) {
   return String(s ?? "")
     .replace(/&/g, "&amp;").replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+    .replace(/>/g, "&gt;").replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+
+function safeClass(s) {
+  return String(s ?? "").replace(/[^A-Za-z0-9_-]/g, "");
 }
 
 function highlightMentions(text) {
@@ -199,7 +206,17 @@ async function api(path, method = "GET", body = null) {
     headers: body ? { "Content-Type": "application/json" } : {},
     body: body ? JSON.stringify(body) : undefined
   });
-  return res.json();
+  let data = null;
+  try {
+    data = await res.json();
+  } catch {
+    data = { ok: false, error: `HTTP ${res.status}` };
+  }
+  if (!res.ok && data && typeof data === "object" && data.ok !== false) {
+    data.ok = false;
+    data.error = data.error || `HTTP ${res.status}`;
+  }
+  return data;
 }
 
 document.querySelectorAll(".tab").forEach((btn) => {
@@ -227,7 +244,7 @@ function renderBoard(posts) {
     <div class="post">
       <div class="post-head">
         <div><span class="author">@${esc(p.author)}</span><span class="kind">${esc(p.kind)}</span></div>
-        <div class="muted">#${p.id} · ${esc(p.created_at)}</div>
+        <div class="muted">#${esc(p.id)} · ${esc(p.created_at)}</div>
       </div>
       <div class="post-body">${highlightMentions(p.body)}</div>
     </div>
@@ -241,15 +258,18 @@ function renderMembers(members) {
     <div class="member-card">
       <div class="member-head">
         <div><b>@${esc(m.handle)}</b> <span class="muted">(${esc(m.role)})</span></div>
-        <span class="pill st-${esc(m.status)}">${esc(m.status)}</span>
+        <span class="pill st-${safeClass(m.status)}">${esc(m.status)}</span>
       </div>
-      <div class="muted">Account: <b>${esc(m.account_slot)}</b> · Unread: ${m.unread_hint}</div>
+      <div class="muted">Account: <b>${esc(m.account_slot)}</b> · Unread: ${esc(m.unread_hint)}</div>
       ${m.branch ? `<div class="muted">Branch: <code>${esc(m.branch)}</code></div>` : ""}
       ${m.owned_paths?.length ? `<div class="muted">Owns: ${esc(m.owned_paths.join(", "))}</div>` : ""}
       ${m.brief ? `<div style="font-size:12px;margin-top:4px;">${esc(m.brief)}</div>` : ""}
-      ${m.role !== "coordinator" && m.status !== "KILLED" ? `<div style="margin-top:6px;"><button class="danger" onclick="killMember('${esc(m.handle)}')">Kill @${esc(m.handle)}</button></div>` : ""}
+      ${m.role !== "coordinator" && m.status !== "KILLED" ? `<div style="margin-top:6px;"><button class="danger" data-kill-handle="${esc(m.handle)}">Kill @${esc(m.handle)}</button></div>` : ""}
     </div>
   `).join("") + '</div>';
+  el.querySelectorAll("button[data-kill-handle]").forEach((btn) => {
+    btn.addEventListener("click", () => killMember(btn.dataset.killHandle));
+  });
 }
 
 function renderGraph(members, posts) {
@@ -270,13 +290,25 @@ function renderGraph(members, posts) {
     pos[h] = { x: cx + R * Math.cos(a), y: cy + R * Math.sin(a) };
   });
 
+  const memberByHandle = new Map(members.map((m) => [m.handle, m]));
+  const workerHandles = members
+    .filter((m) => m.role !== "coordinator" && m.role !== "monitor")
+    .map((m) => m.handle);
+
   const edgeMap = new Map();
   for (const p of sliced) {
     for (const dst of (p.mentions || [])) {
-      const targets = dst === "all" ? handles.filter((h) => h !== p.author) : (pos[dst] ? [dst] : []);
+      let targets = [];
+      if (dst === "all") {
+        targets = handles.filter((h) => h !== p.author);
+      } else if (dst === "workers") {
+        targets = workerHandles.filter((h) => h !== p.author);
+      } else if (pos[dst]) {
+        targets = [dst];
+      }
       for (const t of targets) {
         if (t === p.author) continue;
-        const k = p.author + "->" + t;
+        const k = p.author + "\u0000" + t;
         edgeMap.set(k, (edgeMap.get(k) || 0) + 1);
       }
     }
@@ -284,7 +316,7 @@ function renderGraph(members, posts) {
 
   let edgesSvg = "";
   for (const [k, cnt] of edgeMap.entries()) {
-    const [a, b] = k.split("->");
+    const [a, b] = k.split("\u0000");
     const p1 = pos[a], p2 = pos[b];
     if (!p1 || !p2) continue;
     const mx = (p1.x + p2.x) / 2, my = (p1.y + p2.y) / 2;
@@ -292,7 +324,6 @@ function renderGraph(members, posts) {
     edgesSvg += `<text x="${mx}" y="${my - 4}" fill="#94a3b8" font-size="11" text-anchor="middle">${cnt}</text>`;
   }
 
-  const memberByHandle = new Map(members.map((m) => [m.handle, m]));
   const colorMap = { ACTIVE: "#38bdf8", BUSY: "#c084fc", WAITING: "#fbbf24", SPAWNING: "#4ade80", KILLED: "#f87171" };
   let nodesSvg = handles.map((h) => {
     const p = pos[h];
@@ -317,11 +348,16 @@ function renderGraph(members, posts) {
         <input type="range" min="0" max="${maxStep}" value="${step}" id="replayRange" style="width:260px;" />
         <button id="replayLiveBtn">Live</button>
       </div>
-      ${lastPost ? `<div class="muted" style="margin-top:8px;">#${lastPost.id} @${esc(lastPost.author)}: ${esc(lastPost.body.slice(0, 140))}</div>` : ""}
+      ${lastPost ? `<div class="muted" style="margin-top:8px;">#${esc(lastPost.id)} @${esc(lastPost.author)}: ${esc(String(lastPost.body ?? "").slice(0, 140))}</div>` : ""}
     </div>
   `;
   const range = document.getElementById("replayRange");
-  if (range) range.addEventListener("input", (e) => { replayLimit = Number(e.target.value); renderGraph(members, posts); });
+  if (range) {
+    range.addEventListener("pointerdown", () => { isScrubbing = true; });
+    range.addEventListener("pointerup", () => { isScrubbing = false; });
+    range.addEventListener("change", () => { isScrubbing = false; });
+    range.addEventListener("input", (e) => { replayLimit = Number(e.target.value); renderGraph(members, posts); });
+  }
   const liveBtn = document.getElementById("replayLiveBtn");
   if (liveBtn) liveBtn.addEventListener("click", () => { replayLimit = null; renderGraph(members, posts); });
 }
@@ -334,7 +370,7 @@ function render() {
     goalBar.style.display = "flex";
     goalBar.innerHTML = `
       <div><b>${esc(state.swarm.title)}</b> <span class="muted">(${esc(state.swarm.swarm_id)})</span><div class="muted">${esc(state.swarm.goal)}</div></div>
-      <span class="pill st-${esc(state.swarm.status)}">${esc(state.swarm.status)}</span>
+      <span class="pill st-${safeClass(state.swarm.status)}">${esc(state.swarm.status)}</span>
     `;
     const isAct = state.swarm.status === "ACTIVE";
     doneBtn.disabled = !isAct;
@@ -348,7 +384,7 @@ function render() {
   const members = state?.members || [];
   if (activeTab === "board") renderBoard(posts);
   else if (activeTab === "members") renderMembers(members);
-  else renderGraph(members, posts);
+  else if (!isScrubbing) renderGraph(members, posts);
 }
 
 async function killMember(handle) {
@@ -382,12 +418,18 @@ document.getElementById("postForm").addEventListener("submit", async (e) => {
   const body = input.value.trim();
   if (!body || !state?.swarm) return;
   const handle = document.getElementById("postAs").value;
-  input.value = "";
-  await api("/swarm/post", "POST", { swarm_id: state.swarm.swarm_id, handle, body, kind: "update" });
-  await poll();
+  const res = await api("/swarm/post", "POST", { swarm_id: state.swarm.swarm_id, handle, body, kind: "update" });
+  if (res && res.ok) {
+    input.value = "";
+    await poll();
+  } else if (res && res.error) {
+    alert("Failed to post: " + res.error);
+  }
 });
 
 async function poll() {
+  if (pollInFlight) return;
+  pollInFlight = true;
   try {
     const [listRes, stRes] = await Promise.all([
       api("/swarm/list"),
@@ -401,7 +443,10 @@ async function poll() {
       : '<option value="">No swarms</option>';
     state = stRes;
     render();
-  } catch {}
+  } catch {
+  } finally {
+    pollInFlight = false;
+  }
 }
 
 poll();

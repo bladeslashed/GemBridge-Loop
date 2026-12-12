@@ -287,6 +287,7 @@ TOOLS: list[dict[str, Any]] = [
                             "verify_cmd": {"type": "string"},
                             "use_worktree": {"type": "boolean"},
                             "account_slot": {"type": "string"},
+                            "open_in_new_window": {"type": "boolean", "default": False},
                         },
                     },
                 },
@@ -529,45 +530,45 @@ def _handle_tool_call(store: LoopStore, swarm_store: SwarmStore, name: str, args
         elif name == "swarm_read":
             data = swarm_store.read_board(
                 swarm_id=args.get("swarm_id"),
-                handle=args.get("handle", ""),
-                claim_lease_sec=int(args.get("claim_lease_sec", 600)),
-                limit=int(args.get("limit", 30)),
+                handle=args.get("handle") or "",
+                claim_lease_sec=_int_arg(args, "claim_lease_sec", 600),
+                limit=_int_arg(args, "limit", 30),
             )
         elif name == "swarm_post":
             data = swarm_store.post_message(
                 swarm_id=args.get("swarm_id"),
-                author_handle=args.get("handle", ""),
-                body=args.get("body", ""),
-                kind=args.get("kind", "update"),
-                park=bool(args.get("park", False)),
+                author_handle=args.get("handle") or "",
+                body=args.get("body") or "",
+                kind=args.get("kind") or "update",
+                park=_bool_arg(args, "park", False),
             )
         elif name == "swarm_park":
             data = swarm_store.park_member(
                 swarm_id=args.get("swarm_id"),
-                handle=args.get("handle", ""),
-                note=args.get("note", ""),
+                handle=args.get("handle") or "",
+                note=args.get("note") or "",
             )
         elif name == "swarm_kill":
             data = swarm_store.kill_member(
                 swarm_id=args.get("swarm_id"),
-                handle=args.get("handle", ""),
-                reason=args.get("reason", "Killed by coordinator"),
+                handle=args.get("handle") or "",
+                reason=args.get("reason") or "Killed by coordinator",
             )
         elif name == "swarm_status":
             data = swarm_store.get_swarm_state(
                 swarm_id=args.get("swarm_id"),
-                post_limit=int(args.get("post_limit", 50)),
+                post_limit=_int_arg(args, "post_limit", 50),
             )
         elif name == "swarm_stop":
             data = swarm_store.stop_swarm(
                 swarm_id=args.get("swarm_id"),
-                status=args.get("status", "DONE"),
-                reason=args.get("reason", "Completed by coordinator"),
+                status=args.get("status") or "DONE",
+                reason=args.get("reason") or "Completed by coordinator",
             )
         elif name == "swarm_list":
             data = swarm_store.list_swarms(
                 status=args.get("status"),
-                limit=int(args.get("limit", 20)),
+                limit=_int_arg(args, "limit", 20),
             )
         else:
             return {
@@ -614,8 +615,8 @@ def main() -> None:
                 _write_message(_error_response(req_id, -32602, "params must be an object"))
             continue
 
-        # Notifications have no id and require no response
-        if req_id is None and method.startswith("notifications/"):
+        # JSON-RPC 2.0 notifications omit the "id" member and must not receive a response
+        if "id" not in req:
             continue
 
         if method == "initialize":
