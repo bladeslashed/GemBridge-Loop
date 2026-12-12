@@ -185,6 +185,9 @@ let replayLimit = null;
 let isScrubbing = false;
 let pollInFlight = false;
 
+window.addEventListener("pointerup", () => { isScrubbing = false; });
+window.addEventListener("pointercancel", () => { isScrubbing = false; });
+
 function esc(s) {
   return String(s ?? "")
     .replace(/&/g, "&amp;").replace(/</g, "&lt;")
@@ -221,6 +224,7 @@ async function api(path, method = "GET", body = null) {
 
 document.querySelectorAll(".tab").forEach((btn) => {
   btn.addEventListener("click", () => {
+    isScrubbing = false;
     activeTab = btn.dataset.tab;
     document.querySelectorAll(".tab").forEach((b) => b.classList.toggle("active", b === btn));
     ["board", "members", "graph"].forEach((t) => {
@@ -336,30 +340,60 @@ function renderGraph(members, posts) {
   }).join("");
 
   const lastPost = sliced[sliced.length - 1];
-  el.innerHTML = `
-    <div class="graph-wrap">
-      <svg width="${W}" height="${H}" viewBox="0 0 ${W} ${H}" style="max-width:100%;height:auto;">
-        <defs><marker id="arrow" markerWidth="8" markerHeight="8" refX="26" refY="3" orient="auto"><path d="M0,0 L0,6 L7,3 z" fill="#38bdf8"/></marker></defs>
-        ${edgesSvg}
-        ${nodesSvg}
-      </svg>
-      <div class="scrubber">
-        <span class="muted">Replay post: ${step}/${maxStep}</span>
-        <input type="range" min="0" max="${maxStep}" value="${step}" id="replayRange" style="width:260px;" />
-        <button id="replayLiveBtn">Live</button>
-      </div>
-      ${lastPost ? `<div class="muted" style="margin-top:8px;">#${esc(lastPost.id)} @${esc(lastPost.author)}: ${esc(String(lastPost.body ?? "").slice(0, 140))}</div>` : ""}
-    </div>
+  const svgHtml = `
+    <svg width="${W}" height="${H}" viewBox="0 0 ${W} ${H}" style="max-width:100%;height:auto;">
+      <defs><marker id="arrow" markerWidth="8" markerHeight="8" refX="26" refY="3" orient="auto"><path d="M0,0 L0,6 L7,3 z" fill="#38bdf8"/></marker></defs>
+      ${edgesSvg}
+      ${nodesSvg}
+    </svg>
   `;
-  const range = document.getElementById("replayRange");
-  if (range) {
+  const captionHtml = lastPost
+    ? `#${esc(lastPost.id)} @${esc(lastPost.author)}: ${esc(String(lastPost.body ?? "").slice(0, 140))}`
+    : "";
+
+  let svgWrap = el.querySelector("#graphSvgWrap");
+  let stepLabel = el.querySelector("#replayStepLabel");
+  let range = el.querySelector("#replayRange");
+  let caption = el.querySelector("#replayCaption");
+
+  if (!svgWrap || !range) {
+    el.innerHTML = `
+      <div class="graph-wrap">
+        <div id="graphSvgWrap"></div>
+        <div class="scrubber">
+          <span class="muted" id="replayStepLabel"></span>
+          <input type="range" min="0" max="${maxStep}" value="${step}" id="replayRange" style="width:260px;" />
+          <button id="replayLiveBtn">Live</button>
+        </div>
+        <div class="muted" id="replayCaption" style="margin-top:8px;"></div>
+      </div>
+    `;
+    svgWrap = el.querySelector("#graphSvgWrap");
+    stepLabel = el.querySelector("#replayStepLabel");
+    range = el.querySelector("#replayRange");
+    caption = el.querySelector("#replayCaption");
     range.addEventListener("pointerdown", () => { isScrubbing = true; });
     range.addEventListener("pointerup", () => { isScrubbing = false; });
     range.addEventListener("change", () => { isScrubbing = false; });
-    range.addEventListener("input", (e) => { replayLimit = Number(e.target.value); renderGraph(members, posts); });
+    range.addEventListener("input", (e) => {
+      replayLimit = Number(e.target.value);
+      renderGraph(state?.members || members, state?.posts || posts);
+    });
+    const liveBtn = el.querySelector("#replayLiveBtn");
+    if (liveBtn) {
+      liveBtn.addEventListener("click", () => {
+        isScrubbing = false;
+        replayLimit = null;
+        renderGraph(state?.members || members, state?.posts || posts);
+      });
+    }
   }
-  const liveBtn = document.getElementById("replayLiveBtn");
-  if (liveBtn) liveBtn.addEventListener("click", () => { replayLimit = null; renderGraph(members, posts); });
+
+  svgWrap.innerHTML = svgHtml;
+  if (stepLabel) stepLabel.textContent = `Replay post: ${step}/${maxStep}`;
+  range.max = String(maxStep);
+  if (!isScrubbing) range.value = String(step);
+  if (caption) caption.innerHTML = captionHtml;
 }
 
 function render() {
