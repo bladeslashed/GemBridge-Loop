@@ -403,7 +403,7 @@
 
   function isRealChatPath(p) {
     const norm = normalizeChatPath(p);
-    return /^\/(?:u\/\d+\/)?(?:app\/[A-Za-z0-9_-]{6,}|gem\/[A-Za-z0-9_-]+\/[A-Za-z0-9_-]{6,})$/.test(norm);
+    return /^\/(?:u\/\d+\/)?(?:(?:app|tasks?)\/[A-Za-z0-9_-]{6,}|gem\/[A-Za-z0-9_-]+\/[A-Za-z0-9_-]{6,})$/.test(norm);
   }
 
   function saveThisBinding(patch) {
@@ -795,6 +795,151 @@
     loadConfig().catch(() => {});
   });
 
+  function isInsideExcludedChrome(el) {
+    if (!el || !el.closest) return false;
+    return Boolean(
+      el.closest(
+        'nav, aside, header, [role="navigation"], [role="dialog"], mat-sidenav, bard-sidenav, side-navigation, .sidenav'
+      )
+    );
+  }
+
+  function visibleLabelText(el) {
+    if (!el) return "";
+    const parts = [];
+    const walk = (node) => {
+      if (!node) return;
+      if (node.nodeType === 3) {
+        const t = (node.nodeValue || "").trim();
+        if (t) parts.push(t);
+        return;
+      }
+      if (node.nodeType !== 1) return;
+      const tag = (node.tagName || "").toLowerCase();
+      if (tag === "mat-icon" || tag === "svg" || tag === "style" || tag === "script") return;
+      if (node.getAttribute && node.getAttribute("aria-hidden") === "true") return;
+      const cls = typeof node.className === "string" ? node.className : "";
+      if (/(?:^|\s)(?:mat-icon|material-icons|material-symbols|google-symbols)/i.test(cls)) return;
+      for (const child of node.childNodes || []) walk(child);
+    };
+    walk(el);
+    return parts.join(" ").replace(/\s+/g, " ").trim();
+  }
+
+  function controlLabel(el) {
+    if (!el) return { text: "", aria: "" };
+    const text = visibleLabelText(el);
+    const aria = (el.getAttribute && el.getAttribute("aria-label") ? el.getAttribute("aria-label") : "")
+      .replace(/\s+/g, " ")
+      .trim();
+    return { text, aria };
+  }
+
+  function isTaskControl(el) {
+    const { text, aria } = controlLabel(el);
+    const exactRe = /^(?:task|tasks|tugas)(?:\s+mode)?$/i;
+    const switchRe = /^switch\s+to\s+tasks?(?:\s+mode)?$/i;
+    return exactRe.test(text) || exactRe.test(aria) || switchRe.test(aria);
+  }
+
+  function isChatControl(el) {
+    const { text, aria } = controlLabel(el);
+    const exactRe = /^(?:chat|obrolan)(?:\s+mode)?$/i;
+    const switchRe = /^switch\s+to\s+chat(?:\s+mode)?$/i;
+    return exactRe.test(text) || exactRe.test(aria) || switchRe.test(aria);
+  }
+
+  function isControlSelected(el) {
+    if (!el) return false;
+    const targets = [el];
+    if (el.closest) {
+      const host = el.closest("mat-button-toggle, [role='tab'], [role='radio']");
+      if (host && host !== el) targets.push(host);
+    }
+    for (const node of targets) {
+      if (
+        node.getAttribute?.("aria-selected") === "true" ||
+        node.getAttribute?.("aria-pressed") === "true" ||
+        node.getAttribute?.("aria-checked") === "true" ||
+        node.getAttribute?.("data-selected") === "true" ||
+        node.getAttribute?.("data-active") === "true"
+      ) {
+        return true;
+      }
+      const cls = typeof node.className === "string" ? node.className : "";
+      if (
+        /(?:^|\s)(?:selected|active|is-selected|is-active|mdc-tab--active|mat-mdc-tab-active|mat-button-toggle-checked)(?:\s|$)/i.test(
+          cls
+        )
+      ) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  function findTaskModeToggle() {
+    const ctrlSel =
+      'button, [role="button"], [role="tab"], [role="radio"], [role="switch"], [role="option"], [role="menuitemradio"]';
+    const candidates = Array.from(document.querySelectorAll(ctrlSel)).filter(
+      (el) => isVisible(el) && !isInsideExcludedChrome(el) && isTaskControl(el)
+    );
+    if (!candidates.length) return null;
+
+    // Priority 1: Task control paired with a nearby Chat control (Chat | Task switcher)
+    for (const el of candidates) {
+      let ancestor = el.parentElement;
+      for (let depth = 0; depth < 4 && ancestor; depth += 1) {
+        const siblings = ancestor.querySelectorAll(ctrlSel);
+        for (const sib of siblings) {
+          if (sib !== el && isVisible(sib) && isChatControl(sib)) {
+            return el;
+          }
+        }
+        ancestor = ancestor.parentElement;
+      }
+    }
+
+    // Priority 2: Task control inside main content / composer region
+    for (const el of candidates) {
+      if (el.closest('main, [role="main"], chat-window, input-area-v2')) {
+        return el;
+      }
+    }
+    return null;
+  }
+
+  async function ensureTaskMode(maxWaitMs = 4000) {
+    const deadline = Date.now() + maxWaitMs;
+    let toggle = null;
+    while (Date.now() < deadline) {
+      toggle = findTaskModeToggle();
+      if (toggle) break;
+      await new Promise((r) => setTimeout(r, 200));
+    }
+    if (!toggle) return { ok: false, reason: "Task toggle not found" };
+    if (isControlSelected(toggle)) return { ok: true, alreadyActive: true };
+
+    try {
+      toggle.click();
+    } catch {
+      return { ok: false, reason: "Click failed" };
+    }
+
+    const settleDeadline = Date.now() + 2500;
+    while (Date.now() < settleDeadline) {
+      await new Promise((r) => setTimeout(r, 150));
+      const fresh = findTaskModeToggle() || toggle;
+      if (isControlSelected(fresh)) {
+        await new Promise((r) => setTimeout(r, 250));
+        return { ok: true, clicked: true };
+      }
+    }
+    // Even if aria-selected isn't reflected, wait briefly for composer transition
+    await new Promise((r) => setTimeout(r, 300));
+    return { ok: true, clicked: true, unconfirmed: true };
+  }
+
   async function handleSwarmInit(payload) {
     if (!payload || !payload.swarmId || !payload.handle) return { ok: false, reason: "Invalid payload" };
     const initKey = `${payload.swarmId}:${payload.handle}`;
@@ -826,12 +971,25 @@
       `Start by calling swarm_read(swarm_id='${payload.swarmId}', handle='${payload.handle}'). Complete your brief, then report back via swarm_post(swarm_id='${payload.swarmId}', handle='${payload.handle}', kind='verdict', body='@${parentHandle} ...', park=true) so @${parentHandle} wakes up automatically.`
     );
 
+    let taskModeResult = { ok: false, skipped: true };
+    if ((payload.mode || "task") === "task") {
+      taskModeResult = await ensureTaskMode();
+      // Re-verify composer is mounted after switching from Chat to Task mode
+      for (let i = 0; i < 10; i++) {
+        if (findComposer()) break;
+        await new Promise((r) => setTimeout(r, 250));
+      }
+    }
+
     sending = true;
     try {
       const ok = await injectAndSend(lines.join("\n"));
-      if (!ok) return { ok: false, reason: "Failed to inject brief" };
+      if (!ok) {
+        swarmInitSeen.delete(initKey);
+        return { ok: false, reason: "Failed to inject brief" };
+      }
       lastSendAt = Date.now();
-      showToast(`Spawned @${payload.handle}`);
+      showToast(taskModeResult.ok ? `Spawned @${payload.handle} (Task)` : `Spawned @${payload.handle}`);
     } finally {
       sending = false;
     }
@@ -856,7 +1014,7 @@
       chat_path: chatPath,
       account_slot: payload.accountSlot || "u/0"
     });
-    return { ok: true, chatPath };
+    return { ok: true, chatPath, taskMode: Boolean(taskModeResult.ok) };
   }
 
   async function handleSwarmTick(swarmId, handle) {

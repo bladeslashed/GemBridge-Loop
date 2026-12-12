@@ -415,6 +415,7 @@ async function pollSwarmIfActive() {
             worktreePath: m.worktree_path || "",
             branch: m.branch || "",
             accountSlot: slot,
+            mode: m.mode || "task",
             createdAt: Date.now()
           });
           await persistPendingSpawns();
