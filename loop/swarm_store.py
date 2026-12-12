@@ -32,6 +32,8 @@ _MENTION_RE = re.compile(r"(?<![A-Za-z0-9_])@([A-Za-z0-9][A-Za-z0-9_-]{0,31})")
 VALID_ROLES = frozenset({"coordinator", "worker", "verifier", "monitor"})
 VALID_KINDS = frozenset({"brief", "update", "question", "review", "verdict", "system"})
 DEFAULT_STALL_SEC = 180
+DEFAULT_SPAWN_TIMEOUT_SEC = 90
+MAX_STALL_ALERTS = 3
 
 
 def _utc_now() -> str:
@@ -173,6 +175,8 @@ class SwarmStore:
                     stop_reason TEXT NOT NULL DEFAULT '',
                     account_slots_json TEXT NOT NULL DEFAULT '["u/0"]',
                     stall_notified_at TEXT NOT NULL DEFAULT '',
+                    stall_alert_count INTEGER NOT NULL DEFAULT 0,
+                    stall_signature TEXT NOT NULL DEFAULT '',
                     created_at TEXT NOT NULL,
                     updated_at TEXT NOT NULL
                 );
@@ -192,7 +196,7 @@ class SwarmStore:
                     account_slot TEXT NOT NULL DEFAULT 'u/0',
                     chat_path TEXT NOT NULL DEFAULT '',
                     parent_handle TEXT NOT NULL DEFAULT '',
-                    open_in_new_window INTEGER NOT NULL DEFAULT 1,
+                    open_in_new_window INTEGER NOT NULL DEFAULT 0,
                     last_read_post_id INTEGER NOT NULL DEFAULT 0,
                     locked_until TEXT NOT NULL DEFAULT '',
                     created_at TEXT NOT NULL,
@@ -220,10 +224,18 @@ class SwarmStore:
             )
             for col_def in (
                 "parent_handle TEXT NOT NULL DEFAULT ''",
-                "open_in_new_window INTEGER NOT NULL DEFAULT 1",
+                "open_in_new_window INTEGER NOT NULL DEFAULT 0",
             ):
                 try:
                     conn.execute(f"ALTER TABLE swarm_members ADD COLUMN {col_def}")
+                except sqlite3.OperationalError:
+                    pass
+            for col_def in (
+                "stall_alert_count INTEGER NOT NULL DEFAULT 0",
+                "stall_signature TEXT NOT NULL DEFAULT ''",
+            ):
+                try:
+                    conn.execute(f"ALTER TABLE swarms ADD COLUMN {col_def}")
                 except sqlite3.OperationalError:
                     pass
 
@@ -248,7 +260,7 @@ class SwarmStore:
             "account_slot": row["account_slot"],
             "chat_path": row["chat_path"],
             "parent_handle": row["parent_handle"] if "parent_handle" in row.keys() else "",
-            "open_in_new_window": bool(row["open_in_new_window"]) if "open_in_new_window" in row.keys() else True,
+            "open_in_new_window": bool(row["open_in_new_window"]) if "open_in_new_window" in row.keys() else False,
             "last_read_post_id": int(row["last_read_post_id"] or 0),
             "unread_hint": max(0, int(max_post_id) - int(row["last_read_post_id"] or 0)),
             "locked_until": locked_until,
@@ -287,6 +299,7 @@ class SwarmStore:
         account_slots: list[str] | None = None,
         use_worktrees: bool = False,
         coordinator_chat_path: str = "",
+        include_monitor: bool = False,
     ) -> dict[str, Any]:
         goal_clean = (goal or "").strip()
         if not goal_clean:
@@ -346,7 +359,28 @@ class SwarmStore:
                     "worktree_path": wt_path,
                     "branch": wt_branch,
                     "account_slot": slot,
-                    "open_in_new_window": bool(spec.get("open_in_new_window", True)),
+                    "open_in_new_window": bool(spec.get("open_in_new_window", False)),
+                }
+            )
+
+        if include_monitor and not any(w["role"] == "monitor" or w["handle"] == "monitor" for w in prepared_workers):
+            prepared_workers.append(
+                {
+                    "id": f"sm_{secrets.token_hex(4)}",
+                    "handle": "monitor",
+                    "role": "monitor",
+                    "brief": (
+                        "Dedicated stall monitor (Antigravity swarm_monitor protocol): never edit files, run builds, "
+                        "or do worker tasks. When woken by a stall alert, read the board, identify the single member "
+                        "who can unstick the swarm, post one short '@handle [stall] #<seq> ...' nudge, and park."
+                    ),
+                    "owned_paths": [],
+                    "forbidden_paths": [],
+                    "verify_cmd": "",
+                    "worktree_path": "",
+                    "branch": "",
+                    "account_slot": slots[0],
+                    "open_in_new_window": False,
                 }
             )
 
@@ -460,7 +494,7 @@ class SwarmStore:
         repo_root: str = "",
         base_branch: str = "",
         account_slot: str = "",
-        open_in_new_window: bool = True,
+        open_in_new_window: bool = False,
         park_parent: bool = False,
     ) -> dict[str, Any]:
         """Dynamically delegate a subagent that the extension spawns by opening a new Gemini chat."""
@@ -842,10 +876,13 @@ class SwarmStore:
                         )
                         woken.append(mh)
 
-            conn.execute(
-                "UPDATE swarms SET updated_at = ?, stall_notified_at = '' WHERE id = ?",
-                (now, sid),
-            )
+            if author not in ("monitor", "system"):
+                conn.execute(
+                    "UPDATE swarms SET updated_at = ?, stall_notified_at = '', stall_alert_count = 0, stall_signature = '' WHERE id = ?",
+                    (now, sid),
+                )
+            else:
+                conn.execute("UPDATE swarms SET updated_at = ? WHERE id = ?", (now, sid))
             post_row = conn.execute("SELECT * FROM swarm_posts WHERE id = ?", (post_id,)).fetchone()
 
         return {
@@ -1001,51 +1038,253 @@ class SwarmStore:
             )
         return {"ok": True, "swarm_id": sid, "status": st, "reason": reason_clean}
 
-    def check_stall(self, swarm_id: str, stall_sec: int = DEFAULT_STALL_SEC) -> bool:
-        """If every living member is WAITING past stall_sec, wake @coordinator once."""
-        now_dt = datetime.now(timezone.utc)
+    def check_stall(
+        self,
+        swarm_id: str,
+        stall_sec: int = DEFAULT_STALL_SEC,
+        spawn_timeout_sec: int = DEFAULT_SPAWN_TIMEOUT_SEC,
+    ) -> bool:
+        """Antigravity-inspired anti-stall guardrail for active swarms.
+
+        Detects all 3 real stall failure modes at zero idle token cost:
+        1. SPAWNING timeout: a worker stays SPAWNING past spawn_timeout_sec with no tab ack.
+        2. Unresponsive ACTIVE member: a non-coordinator member is ACTIVE (not BUSY/leased)
+           past stall_sec without posting (catches dropped/throttled/out-of-quota worker tabs).
+        3. All-WAITING deadlock: every living non-monitor member (including @coordinator) is
+           WAITING past stall_sec; diagnoses unanswered @mentions vs. unaddressed results.
+
+        Escalation ladder (capped at MAX_STALL_ALERTS per stall signature):
+        - Alert #1: wakes live @monitor (if spawned & WAITING) OR directly re-pings the single
+          member who can unstick the swarm citing #seq and idle timestamp.
+        - Alert #2+: escalates to @coordinator so it can reassign, switch account, or swarm_kill.
+        """
+        now_dt = datetime.now().astimezone()
         now = now_dt.isoformat(timespec="seconds")
         with self._connect() as conn:
             srow = conn.execute("SELECT * FROM swarms WHERE id = ?", (swarm_id,)).fetchone()
             if srow is None or srow["status"] != "ACTIVE":
                 return False
             members = conn.execute(
-                "SELECT * FROM swarm_members WHERE swarm_id = ? AND status != 'KILLED'",
+                "SELECT * FROM swarm_members WHERE swarm_id = ? AND status != 'KILLED' ORDER BY datetime(created_at) ASC",
                 (swarm_id,),
             ).fetchall()
-            if not members or any(m["status"] != "WAITING" for m in members):
+            if not members:
                 return False
-            last_upd = _parse_iso(srow["updated_at"])
-            if not last_upd or (now_dt - last_upd).total_seconds() < stall_sec:
+
+            monitor_row = next((m for m in members if m["role"] == "monitor"), None)
+            work_members = [m for m in members if m["role"] != "monitor"]
+            if not work_members:
                 return False
-            if srow["stall_notified_at"]:
-                return False
-            coord = next((m for m in members if m["role"] == "coordinator"), None) or next(
-                (m for m in members if m["handle"] == "coordinator"), members[0]
+
+            coord = next((m for m in work_members if m["role"] == "coordinator"), None) or next(
+                (m for m in work_members if m["handle"] == "coordinator"), work_members[0]
             )
             coord_handle = coord["handle"]
+            posts = conn.execute(
+                "SELECT * FROM swarm_posts WHERE swarm_id = ? ORDER BY id ASC",
+                (swarm_id,),
+            ).fetchall()
+            latest_post_id = int(posts[-1]["id"]) if posts else 0
+
+            def _hhmm(iso_ts: str | None) -> str:
+                dt = _parse_iso(iso_ts)
+                return dt.astimezone().strftime("%H:%M") if dt else "unknown"
+
+            def _age_sec(iso_ts: str | None) -> float:
+                dt = _parse_iso(iso_ts)
+                if not dt:
+                    return 0.0
+                return (now_dt - dt.astimezone()).total_seconds()
+
+            def _last_mention_seq(target_handle: str) -> int:
+                for p in reversed(posts):
+                    if p["author_handle"] in ("monitor", "system", target_handle):
+                        continue
+                    mentions = json.loads(p["mentions_json"] or "[]")
+                    if target_handle in mentions or "all" in mentions or (
+                        "workers" in mentions and target_handle != coord_handle
+                    ):
+                        return int(p["id"])
+                return 0
+
+            def _last_author_seq(author_h: str) -> int:
+                for p in reversed(posts):
+                    if p["author_handle"] == author_h:
+                        return int(p["id"])
+                return 0
+
+            # --- Detect stall condition (priority: SPAWNING timeout -> unresponsive ACTIVE -> all-WAITING) ---
+            stall_sig = ""
+            primary_target = coord
+            primary_msg = ""
+            escalate_msg = ""
+
+            # 1. SPAWNING timeout
+            for m in work_members:
+                if m["status"] == "SPAWNING" and _age_sec(m["updated_at"]) >= spawn_timeout_sec:
+                    since = _hhmm(m["updated_at"])
+                    age = int(_age_sec(m["updated_at"]))
+                    stall_sig = f"spawning:{m['handle']}"
+                    primary_target = coord
+                    primary_msg = (
+                        f"@{coord_handle} [stall] @{m['handle']} has been SPAWNING since {since} ({age}s) "
+                        f"with no browser tab ack. Check the extension or swarm_kill / re-delegate."
+                    )
+                    escalate_msg = primary_msg
+                    break
+
+            # 2. Unresponsive ACTIVE non-coordinator member (not BUSY / lease expired or never claimed)
+            if not stall_sig:
+                for m in work_members:
+                    if m["handle"] == coord_handle:
+                        continue
+                    if m["status"] != "ACTIVE" or _is_future(m["locked_until"]):
+                        continue
+                    age = _age_sec(m["updated_at"])
+                    if age < stall_sec:
+                        continue
+                    mention_seq = _last_mention_seq(m["handle"])
+                    author_seq = _last_author_seq(m["handle"])
+                    if mention_seq > author_seq or latest_post_id > int(m["last_read_post_id"] or 0):
+                        ref_seq = mention_seq or latest_post_id
+                        since = _hhmm(m["updated_at"])
+                        stall_sig = f"active:{m['handle']}:{ref_seq}"
+                        primary_target = m
+                        primary_msg = (
+                            f"@{m['handle']} [stall] #{ref_seq} is waiting for you "
+                            f"(unresponsive since {since}, {int(age)}s). Read the board and post an update."
+                        )
+                        escalate_msg = (
+                            f"@{coord_handle} [stall] @{m['handle']} is still unresponsive since {since} "
+                            f"after #{ref_seq} (may be out of quota or tab stuck). Reassign or swarm_kill."
+                        )
+                        break
+
+            # 3. All-WAITING deadlock (every non-monitor member, coordinator included, is WAITING)
+            if not stall_sig and all(m["status"] == "WAITING" for m in work_members):
+                board_age = _age_sec(srow["updated_at"])
+                if board_age >= stall_sec:
+                    since = _hhmm(srow["updated_at"])
+                    # 3a. Check for unanswered @mention to a waiting worker
+                    unanswered: tuple[sqlite3.Row, int] | None = None
+                    for m in work_members:
+                        m_seq = _last_mention_seq(m["handle"])
+                        a_seq = _last_author_seq(m["handle"])
+                        if m_seq > a_seq:
+                            unanswered = (m, m_seq)
+                            break
+                    if unanswered:
+                        target_m, ref_seq = unanswered
+                        stall_sig = f"waiting_mention:{target_m['handle']}:{ref_seq}"
+                        primary_target = target_m
+                        primary_msg = (
+                            f"@{target_m['handle']} [stall] #{ref_seq} is for you "
+                            f"(everyone waiting since {since})."
+                        )
+                        escalate_msg = (
+                            f"@{coord_handle} [stall] @{target_m['handle']} never answered #{ref_seq} "
+                            f"(waiting since {since}; may be out of quota). Reassign or swarm_kill."
+                        )
+                    else:
+                        # 3b. Check for a result addressed to nobody after coordinator's last read
+                        coord_read = int(coord["last_read_post_id"] or 0)
+                        unaddressed = [
+                            p
+                            for p in posts
+                            if int(p["id"]) > coord_read
+                            and p["author_handle"] not in (coord_handle, "monitor", "system")
+                            and coord_handle not in json.loads(p["mentions_json"] or "[]")
+                        ]
+                        if unaddressed:
+                            seq_list = ", ".join(f"#{p['id']}" for p in unaddressed[-3:])
+                            stall_sig = f"unaddressed:{unaddressed[-1]['id']}"
+                            primary_target = coord
+                            primary_msg = (
+                                f"@{coord_handle} [stall] {seq_list} were posted without @{coord_handle}; "
+                                f"everyone has been waiting since {since}."
+                            )
+                            escalate_msg = primary_msg
+                        else:
+                            # 3c. General deadlock
+                            stall_sig = f"deadlock:{latest_post_id}"
+                            primary_target = coord
+                            primary_msg = (
+                                f"@{coord_handle} [stall] All swarm members have been WAITING since {since} "
+                                f"({int(board_age)}s, latest post #{latest_post_id}). "
+                                "Inspect the board, unblock stalled workers, or close the swarm if complete."
+                            )
+                            escalate_msg = primary_msg
+
+            if not stall_sig:
+                return False
+
+            prev_sig = srow["stall_signature"] if "stall_signature" in srow.keys() else ""
+            prev_count = int(srow["stall_alert_count"] or 0) if "stall_alert_count" in srow.keys() else 0
+            if stall_sig == prev_sig:
+                if prev_count >= MAX_STALL_ALERTS:
+                    return False
+                if srow["stall_notified_at"] and _age_sec(srow["stall_notified_at"]) < stall_sec:
+                    return False
+                alert_num = prev_count + 1
+            else:
+                alert_num = 1
+
+            # Route alert:
+            # - If a dedicated live @monitor member is WAITING and this is alert #1, wake @monitor!
+            # - Otherwise, watchdog posts directly as author='monitor' (alert #1 -> primary_target, alert #2+ -> @coordinator).
+            if monitor_row is not None and monitor_row["status"] == "WAITING" and alert_num == 1:
+                mon_handle = monitor_row["handle"]
+                conn.execute(
+                    """
+                    INSERT INTO swarm_posts (swarm_id, author_handle, mentions_json, kind, body, created_at)
+                    VALUES (?, 'system', ?, 'system', ?, ?)
+                    """,
+                    (
+                        swarm_id,
+                        json.dumps([mon_handle]),
+                        f"@{mon_handle} [watchdog] Possible stall detected ({stall_sig}). "
+                        f"Check swarm_status and post at most one targeted @handle [stall] nudge, then park.",
+                        now,
+                    ),
+                )
+                conn.execute(
+                    "UPDATE swarm_members SET status = 'ACTIVE', locked_until = '', updated_at = ? WHERE id = ?",
+                    (now, monitor_row["id"]),
+                )
+            else:
+                target_row = primary_target if alert_num == 1 else coord
+                msg_body = primary_msg if alert_num == 1 else escalate_msg
+                conn.execute(
+                    """
+                    INSERT INTO swarm_posts (swarm_id, author_handle, mentions_json, kind, body, created_at)
+                    VALUES (?, 'monitor', ?, 'system', ?, ?)
+                    """,
+                    (swarm_id, json.dumps([target_row["handle"]]), msg_body, now),
+                )
+                conn.execute(
+                    "UPDATE swarm_members SET status = 'ACTIVE', locked_until = '', updated_at = ? WHERE id = ?",
+                    (now, target_row["id"]),
+                )
+
             conn.execute(
-                """
-                INSERT INTO swarm_posts (swarm_id, author_handle, mentions_json, kind, body, created_at)
-                VALUES (?, 'monitor', ?, 'system', ?, ?)
-                """,
-                (
-                    swarm_id,
-                    json.dumps([coord_handle]),
-                    f"@{coord_handle} All swarm members have been WAITING for >{stall_sec}s with no progress. "
-                    "Inspect the board, unblock stalled workers, or close the swarm if complete.",
-                    now,
-                ),
-            )
-            conn.execute(
-                "UPDATE swarm_members SET status = 'ACTIVE', locked_until = '', updated_at = ? WHERE id = ?",
-                (now, coord["id"]),
-            )
-            conn.execute(
-                "UPDATE swarms SET stall_notified_at = ?, updated_at = ? WHERE id = ?",
-                (now, now, swarm_id),
+                "UPDATE swarms SET stall_notified_at = ?, stall_alert_count = ?, stall_signature = ?, updated_at = ? WHERE id = ?",
+                (now, alert_num, stall_sig, now, swarm_id),
             )
             return True
+
+    def check_all_stalls(
+        self,
+        stall_sec: int = DEFAULT_STALL_SEC,
+        spawn_timeout_sec: int = DEFAULT_SPAWN_TIMEOUT_SEC,
+    ) -> int:
+        """Scan all ACTIVE swarms and trigger anti-stall actions where needed."""
+        with self._connect() as conn:
+            rows = conn.execute("SELECT id FROM swarms WHERE status = 'ACTIVE'").fetchall()
+        triggered = 0
+        for r in rows:
+            if self.check_stall(r["id"], stall_sec=stall_sec, spawn_timeout_sec=spawn_timeout_sec):
+                triggered += 1
+        return triggered
 
     def get_swarm_state(self, *, swarm_id: str | None = None, post_limit: int = 100) -> dict[str, Any]:
         with self._connect() as conn:

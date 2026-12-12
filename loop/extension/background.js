@@ -1,3 +1,5 @@
+importScripts("focus_queue.js");
+
 const BRIDGE_BASE = "http://127.0.0.1:8799";
 const ALARM_NAME = "gembridge_loop_poll";
 const ACTIVE_COLOR = "#0ea5e9"; // Vivid Cyan-Blue for GemBridge
@@ -11,22 +13,43 @@ const lastReloadByTab = new Map();
 const lastReopenByPath = new Map();
 const REOPEN_COOLDOWN_MS = 90000;
 
+const focusQueue = new FocusQueue({
+  getActiveTabId: async (windowId) => {
+    const q = windowId != null ? { windowId, active: true } : { currentWindow: true, active: true };
+    const activeTabs = await chrome.tabs.query(q);
+    return activeTabs?.[0]?.id ?? null;
+  },
+  activateTab: async (tabId) => {
+    await chrome.tabs.update(tabId, { active: true });
+  }
+});
+
 function isRealChatPath(p) {
   const norm = normalizeChatPath(p);
   return /^\/(?:u\/\d+\/)?(?:(?:app|tasks?)\/[A-Za-z0-9_-]{6,}|gem\/[A-Za-z0-9_-]+\/[A-Za-z0-9_-]{6,})$/.test(norm);
 }
 
-async function reopenChatWindowIfMissing(normPath) {
+function pickTargetGeminiWindowId(tabs) {
+  if (!Array.isArray(tabs) || tabs.length === 0) return undefined;
+  const active = tabs.find((t) => t.active && t.windowId != null);
+  if (active) return active.windowId;
+  const first = tabs.find((t) => t.windowId != null);
+  return first ? first.windowId : undefined;
+}
+
+async function reopenChatTabIfMissing(normPath, existingTabs = []) {
   if (!isRealChatPath(normPath)) return false;
   const prev = lastReopenByPath.get(normPath) || 0;
   if (Date.now() - prev < REOPEN_COOLDOWN_MS) return false;
   lastReopenByPath.set(normPath, Date.now());
   try {
-    await chrome.windows.create({
+    const windowId = pickTargetGeminiWindowId(existingTabs);
+    const createOpts = {
       url: `https://gemini.google.com${normPath}`,
-      focused: false,
-      type: "normal"
-    });
+      active: false
+    };
+    if (windowId != null) createOpts.windowId = windowId;
+    await chrome.tabs.create(createOpts);
     return true;
   } catch {
     return false;
@@ -265,19 +288,22 @@ async function sendWithFocusFallback(tab, msg) {
     await injectIntoTab(tab.id);
     res = await sendTabMessage(tab.id, msg);
   }
-  if (res && res.needsFocus && !tab.active && tab.windowId != null) {
-    let prevActiveId = null;
-    try {
-      const activeTabs = await chrome.tabs.query({ windowId: tab.windowId, active: true });
-      prevActiveId = activeTabs?.[0]?.id ?? null;
-      await chrome.tabs.update(tab.id, { active: true });
-      await new Promise((r) => setTimeout(r, 250));
-      res = await sendTabMessage(tab.id, msg);
-      if (prevActiveId && prevActiveId !== tab.id) {
-        await new Promise((r) => setTimeout(r, 600));
-        await chrome.tabs.update(prevActiveId, { active: true }).catch(() => {});
-      }
-    } catch {}
+  if (res && res.waitingConfirmation && !tab.active) {
+    return focusQueue.enqueue({
+      windowId: tab.windowId,
+      tabId: tab.id,
+      mode: "hold",
+      reason: "waiting_confirmation"
+    });
+  }
+  if (res && res.needsFocus && !tab.active) {
+    return focusQueue.enqueue({
+      windowId: tab.windowId,
+      tabId: tab.id,
+      mode: "auto",
+      reason: msg?.type || "send",
+      run: () => sendTabMessage(tab.id, msg)
+    });
   }
   return res;
 }
@@ -353,9 +379,9 @@ async function nudgeBoundTabsIfReady() {
       const tab = tabByPath.get(normPath);
       if (!tab || !tab.id) {
         // If user navigated that Gemini tab to another chat (or closed it) while an ACTIVE loop is ready,
-        // reopen the bound chat URL in its own dedicated window without disrupting their current chat.
+        // reopen the bound chat URL as a background tab in the existing Gemini window.
         if (boundLoop && boundLoop.status === "ACTIVE") {
-          await reopenChatWindowIfMissing(normPath);
+          await reopenChatTabIfMissing(normPath, tabs);
         }
         continue;
       }
@@ -445,12 +471,15 @@ async function pollSwarmIfActive() {
       const targetUrl = slot === "u/0" ? "https://gemini.google.com/app" : `https://gemini.google.com/${slot}/app`;
       try {
         let createdTabId = null;
-        const useNewWindow = m.open_in_new_window !== false;
+        const useNewWindow = m.open_in_new_window === true;
         if (useNewWindow) {
           const win = await chrome.windows.create({ url: targetUrl, focused: false, type: "normal" });
           createdTabId = win?.tabs?.[0]?.id || null;
         } else {
-          const created = await chrome.tabs.create({ url: targetUrl, active: false });
+          const windowId = pickTargetGeminiWindowId(tabs);
+          const createOpts = { url: targetUrl, active: false };
+          if (windowId != null) createOpts.windowId = windowId;
+          const created = await chrome.tabs.create(createOpts);
           createdTabId = created?.id || null;
         }
         if (createdTabId) {
@@ -494,7 +523,7 @@ async function pollSwarmIfActive() {
       const tab = targetPath ? tabByPath.get(targetPath) : null;
       if (!tab || !tab.id) {
         if (targetPath) {
-          await reopenChatWindowIfMissing(targetPath);
+          await reopenChatTabIfMissing(targetPath, tabs);
         }
         continue;
       }
@@ -544,12 +573,10 @@ chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
       await loadPendingSpawns();
       const pending = pendingSpawns.get(tabId);
       if (pending && changeInfo.status === "complete") {
-        // Keep pending until SWARM_INIT succeeds so auth redirects don't drop it
-        let res = await sendTabMessage(tabId, { type: "SWARM_INIT", payload: pending });
-        if (res.missingReceiver) {
-          await injectIntoTab(tabId);
-          res = await sendTabMessage(tabId, { type: "SWARM_INIT", payload: pending });
-        }
+        // Keep pending until SWARM_INIT succeeds so auth redirects don't drop it;
+        // uses FocusQueue automatically if Opera GX suppresses background send/Task-mode click.
+        const targetTab = tab && tab.id ? tab : { id: tabId, windowId: tab?.windowId, active: Boolean(tab?.active) };
+        const res = await sendWithFocusFallback(targetTab, { type: "SWARM_INIT", payload: pending });
         if (res && res.ok) {
           pendingSpawns.delete(tabId);
           spawningInFlight.delete(`${pending.swarmId}:${pending.handle}`);
@@ -562,6 +589,7 @@ chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
 
 chrome.tabs.onRemoved.addListener(async (tabId) => {
   lastReloadByTab.delete(tabId);
+  focusQueue.clearTab(tabId);
   await loadPendingSpawns();
   const pending = pendingSpawns.get(tabId);
   if (pending) {
@@ -569,10 +597,6 @@ chrome.tabs.onRemoved.addListener(async (tabId) => {
     spawningInFlight.delete(`${pending.swarmId}:${pending.handle}`);
     await persistPendingSpawns();
   }
-});
-
-chrome.tabs.onRemoved.addListener((tabId) => {
-  lastReloadByTab.delete(tabId);
 });
 
 chrome.runtime.onInstalled.addListener(() => {

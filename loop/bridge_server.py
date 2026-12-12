@@ -12,6 +12,7 @@ import argparse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
+import threading
 from typing import Any
 from urllib.parse import parse_qs, urlsplit
 
@@ -20,6 +21,7 @@ from swarm_store import SwarmStore
 from swarm_ui import SWARM_UI_HTML
 
 DEFAULT_PORT = int(os.environ.get("GEMBRIDGE_LOOP_BRIDGE_PORT", "8799"))
+WATCHDOG_INTERVAL_SEC = max(10, int(os.environ.get("GEMBRIDGE_SWARM_WATCHDOG_SEC", "30")))
 DEFAULT_CONTINUE_PROMPT = "Use @gembridge-loop and @Gembridge to continue my active GemBridge loop."
 DEFAULT_TARGETED_PROMPT = "Use @gembridge-loop and @Gembridge to continue loop {loop_id}."
 
@@ -281,7 +283,7 @@ class BridgeHandler(BaseHTTPRequestHandler):
                     repo_root=str(body.get("repo_root") or ""),
                     base_branch=str(body.get("base_branch") or ""),
                     account_slot=str(body.get("account_slot") or ""),
-                    open_in_new_window=self._as_bool(body.get("open_in_new_window"), True),
+                    open_in_new_window=self._as_bool(body.get("open_in_new_window"), False),
                     park_parent=self._as_bool(body.get("park_parent"), False),
                 )
                 self._send_json(200, res)
@@ -376,6 +378,19 @@ def main() -> None:
 
     BoundHandler.store = store
     BoundHandler.swarm_store = swarm_store
+
+    stop_watchdog = threading.Event()
+
+    def _watchdog_loop() -> None:
+        while not stop_watchdog.wait(WATCHDOG_INTERVAL_SEC):
+            try:
+                swarm_store.check_all_stalls()
+            except Exception:
+                pass
+
+    watchdog_thread = threading.Thread(target=_watchdog_loop, name="swarm-stall-watchdog", daemon=True)
+    watchdog_thread.start()
+
     server = ReuseThreadingHTTPServer(("127.0.0.1", args.port), BoundHandler)
     print(f"[gembridge-loop] Bridge listening on http://127.0.0.1:{args.port} (DB: {store.db_path})", flush=True)
     try:
@@ -383,6 +398,7 @@ def main() -> None:
     except KeyboardInterrupt:
         pass
     finally:
+        stop_watchdog.set()
         server.server_close()
 
 

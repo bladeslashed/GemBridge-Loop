@@ -263,6 +263,11 @@ TOOLS: list[dict[str, Any]] = [
                 "repo_root": {"type": "string", "description": "Repository root path (used for optional git worktrees)."},
                 "base_branch": {"type": "string", "description": "Optional base git branch for worker worktrees."},
                 "use_worktrees": {"type": "boolean", "default": False, "description": "Create an isolated git worktree per worker."},
+                "include_monitor": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "Spawn a dedicated @monitor stall-watcher agent (Antigravity swarm_monitor style) alongside the zero-token bridge watchdog.",
+                },
                 "account_slots": {
                     "type": "array",
                     "items": {"type": "string"},
@@ -311,7 +316,7 @@ TOOLS: list[dict[str, Any]] = [
                 "repo_root": {"type": "string"},
                 "base_branch": {"type": "string"},
                 "account_slot": {"type": "string", "description": "Optional Google account slot (e.g. 'u/0', 'u/1', 'u/2', 'u/3'); auto round-robin if omitted."},
-                "open_in_new_window": {"type": "boolean", "default": True, "description": "Open the subagent in a dedicated browser window (default true to prevent background-tab throttling)."},
+                "open_in_new_window": {"type": "boolean", "default": False, "description": "Open the subagent in a separate browser window (default false: spawns a tab in the same window using the serialized Focus Queue)."},
                 "park_parent": {"type": "boolean", "default": False, "description": "Park parent_handle in WAITING state immediately until the subagent @mentions it."},
             },
         },
@@ -502,6 +507,7 @@ def _handle_tool_call(store: LoopStore, swarm_store: SwarmStore, name: str, args
                 base_branch=args.get("base_branch") or "",
                 account_slots=args.get("account_slots"),
                 use_worktrees=_bool_arg(args, "use_worktrees", False),
+                include_monitor=_bool_arg(args, "include_monitor", False),
             )
         elif name == "swarm_delegate":
             data = swarm_store.delegate_subagent(
@@ -517,7 +523,7 @@ def _handle_tool_call(store: LoopStore, swarm_store: SwarmStore, name: str, args
                 repo_root=args.get("repo_root") or "",
                 base_branch=args.get("base_branch") or "",
                 account_slot=args.get("account_slot") or "",
-                open_in_new_window=_bool_arg(args, "open_in_new_window", True),
+                open_in_new_window=_bool_arg(args, "open_in_new_window", False),
                 park_parent=_bool_arg(args, "park_parent", False),
             )
         elif name == "swarm_read":

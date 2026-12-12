@@ -153,6 +153,28 @@
     return txt.length > 0;
   }
 
+  function hasPendingConfirmationCard() {
+    const confirmRe = /^(?:confirm|allow|approve|run|continue|accept|yes,?\s*allow|izinkan|setuju|konfirmasi)$/i;
+    const cancelRe = /^(?:cancel|deny|decline|reject|no|batal|tolak)$/i;
+    const containers = document.querySelectorAll(
+      'model-response, [role="dialog"], [data-test-id*="confirm" i], [data-test-id*="approval" i]'
+    );
+    for (const box of containers) {
+      if (!isVisible(box)) continue;
+      let hasConfirm = false;
+      let hasCancel = false;
+      for (const btn of box.querySelectorAll('button, [role="button"]')) {
+        if (!isVisible(btn) || btn.disabled) continue;
+        const lbl = (btn.innerText || btn.textContent || btn.getAttribute("aria-label") || "").trim();
+        if (!lbl || lbl.length > 32) continue;
+        if (confirmRe.test(lbl)) hasConfirm = true;
+        else if (cancelRe.test(lbl)) hasCancel = true;
+        if (hasConfirm && hasCancel) return true;
+      }
+    }
+    return false;
+  }
+
   function parseResetDelayMinutes(text) {
     const s = String(text || "");
     // 1. Relative duration: e.g. "in 4 hours 15 minutes", "in 45 min", "dalam 3 jam 20 menit"
@@ -698,6 +720,9 @@
 
       const composer = findComposer();
       if (!composer) return { ok: false, reason: "Composer not found on page" };
+      if (!force && hasPendingConfirmationCard()) {
+        return { ok: false, waitingConfirmation: true, reason: "Waiting for user confirmation" };
+      }
       if (!force && composerHasDraft(composer)) return { ok: false, reason: "Draft text in composer" };
 
       const cleanOverride = String(overrideLoopId || "").trim();
@@ -984,9 +1009,15 @@
     if (payload.forbiddenPaths?.length) lines.push(`Do not touch: ${payload.forbiddenPaths.join(", ")}`);
     if (payload.worktreePath) lines.push(`Worktree: ${payload.worktreePath} (branch ${payload.branch || ""})`);
     if (payload.verifyCmd) lines.push(`Verify command: ${payload.verifyCmd}`);
-    lines.push(
-      `Start by calling swarm_read(swarm_id='${payload.swarmId}', handle='${payload.handle}'). Complete your brief, then report back via swarm_post(swarm_id='${payload.swarmId}', handle='${payload.handle}', kind='verdict', body='@${parentHandle} ...', park=true) so @${parentHandle} wakes up automatically.`
-    );
+    if (payload.role === "monitor") {
+      lines.push(
+        "MONITOR RULES: Never edit files, run builds, review code, or do worker tasks. Call swarm_read and swarm_status to check for stalls. Post ONLY to break a real stall: one short post addressed to ONE member (`@handle [stall] #<seq> ...`), citing the post #seq and since when. Never use @all, never reply to replies, and always pass park=true."
+      );
+    } else {
+      lines.push(
+        `Start by calling swarm_read(swarm_id='${payload.swarmId}', handle='${payload.handle}'). Complete your brief, then report back via swarm_post(swarm_id='${payload.swarmId}', handle='${payload.handle}', kind='verdict', body='@${parentHandle} ...', park=true) so @${parentHandle} wakes up automatically.`
+      );
+    }
 
     let taskModeResult = { ok: false, skipped: true };
     if ((payload.mode || "task") === "task") {
@@ -1003,7 +1034,11 @@
       const ok = await injectAndSend(lines.join("\n"));
       if (!ok) {
         swarmInitSeen.delete(initKey);
-        return { ok: false, reason: "Failed to inject brief" };
+        return {
+          ok: false,
+          needsFocus: Boolean(document.hidden),
+          reason: document.hidden ? "Background tab suppressed brief send" : "Failed to inject brief"
+        };
       }
       lastSendAt = Date.now();
       showToast(taskModeResult.ok ? `Spawned @${payload.handle} (Task)` : `Spawned @${payload.handle}`);
@@ -1044,6 +1079,9 @@
     if (Date.now() - lastSendAt < MIN_SEND_COOLDOWN_MS) return { ok: false, reason: "Cooldown" };
     const composer = findComposer();
     if (!composer || composerHasDraft(composer)) return { ok: false, reason: "Composer unavailable or has draft" };
+    if (hasPendingConfirmationCard()) {
+      return { ok: false, waitingConfirmation: true, reason: "Waiting for user confirmation" };
+    }
 
     sending = true;
     try {

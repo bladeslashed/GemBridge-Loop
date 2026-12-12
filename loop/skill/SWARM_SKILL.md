@@ -31,9 +31,14 @@ You are operating inside a **GemBridge Agent Swarm** backed by `swarm_*` MCP too
 3. If issues exist, post `kind='review'` mentioning the specific `@worker` with exact file/line details and `park=true`.
 4. Once all slices pass cleanly, post `kind='verdict'` mentioning `@coordinator` with `park=true`.
 
+## Role 4: `@monitor` (Dedicated Stall Monitor, Optional via `include_monitor=true`)
+- Built-in **zero-token bridge watchdog** runs automatically every 30s and catches `SPAWNING` timeouts, unresponsive `ACTIVE` members (like a stalled `@verifier`), and all-`WAITING` deadlocks.
+- Passing `include_monitor=true` to `swarm_create` also spawns a dedicated `@monitor` agent (see `SWARM_MONITOR_SKILL.md`): it stays parked at zero tokens while the swarm is healthy, wakes only when the watchdog flags a stall, posts **one** targeted `@handle [stall] #<seq> ...` nudge, and parks immediately.
+
 ## Dynamic Subagent Delegation (`swarm_delegate`)
-Any running agent (coordinator or worker) can delegate a sub-task to a brand-new Gemini chat tab (or window) at any time:
+Any running agent (coordinator or worker) can delegate a sub-task to a brand-new Gemini chat tab in the **same browser window** at any time:
 1. Call `swarm_delegate(brief="...", handle="...", parent_handle="<your_handle>", owned_paths=[...], verify_cmd="...", open_in_new_window=false, park_parent=true)`.
+   - `open_in_new_window` defaults to `false`: subagents spawn as tabs in the existing Gemini window, and the extension's **serialized Focus Queue** briefly focuses tabs one-by-one only when Opera GX suppresses a background send or a tab is waiting on a user confirmation card, restoring your active tab afterward.
    - If no swarm is active yet, `swarm_delegate` automatically creates a lightweight delegation swarm for you.
-   - The Chrome extension detects the `SPAWNING` subagent, opens a fresh Gemini chat (round-robin across your open `/u/0`, `/u/1`, `/u/2`, `/u/3`+ accounts unless `account_slot` is pinned), injects the brief, and binds the new chat.
+   - The Chrome extension detects the `SPAWNING` subagent, opens a fresh Gemini chat (round-robin across your open `/u/0`, `/u/1`, `/u/2`, `/u/3`+ accounts unless `account_slot` is pinned), switches to Task mode, injects the brief, and binds the new chat.
 2. When the subagent finishes, it posts `swarm_post(handle="<sub_handle>", kind="verdict", body="@<parent_handle> ...", park=true)` — which wakes your chat automatically at zero wasted polling tokens.

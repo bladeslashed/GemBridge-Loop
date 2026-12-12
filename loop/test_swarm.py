@@ -152,31 +152,163 @@ def test_bridge_swarm_delegate_endpoint() -> None:
 
 
 
-def test_default_open_in_new_window() -> None:
+def test_default_single_window_tabs() -> None:
     with tempfile.TemporaryDirectory() as tmp:
         store = SwarmStore(Path(tmp) / "loops.db")
         created = store.create_swarm(
-            title="Window Default Test",
-            goal="Verify workers default to dedicated windows",
+            title="Single Window Default Test",
+            goal="Verify workers default to same-window tabs unless open_in_new_window=True",
             workers=[
-                {"handle": "w_default", "brief": "default window"},
-                {"handle": "w_tab", "brief": "explicit tab", "open_in_new_window": False},
+                {"handle": "w_default", "brief": "default tab"},
+                {"handle": "w_win", "brief": "explicit window", "open_in_new_window": True},
             ],
         )
         by_h = {m["handle"]: m for m in created["members"]}
-        assert by_h["w_default"]["open_in_new_window"] is True
-        assert by_h["w_tab"]["open_in_new_window"] is False
-        store.delegate_subagent(swarm_id=created["swarm"]["swarm_id"], handle="d_win", brief="default win")
-        d_tab = store.delegate_subagent(
-            swarm_id=created["swarm"]["swarm_id"], handle="d_tab", brief="tab", open_in_new_window=False
+        assert by_h["w_default"]["open_in_new_window"] is False
+        assert by_h["w_win"]["open_in_new_window"] is True
+        store.delegate_subagent(swarm_id=created["swarm"]["swarm_id"], handle="d_default", brief="default tab")
+        store.delegate_subagent(
+            swarm_id=created["swarm"]["swarm_id"], handle="d_win", brief="explicit win", open_in_new_window=True
         )
         by_h2 = {m["handle"]: m for m in store.get_swarm_state(swarm_id=created["swarm"]["swarm_id"])["members"]}
+        assert by_h2["d_default"]["open_in_new_window"] is False
         assert by_h2["d_win"]["open_in_new_window"] is True
-        assert by_h2["d_tab"]["open_in_new_window"] is False
+
+
+def test_stall_unresponsive_active_member_escalation_and_cap() -> None:
+    from datetime import datetime, timedelta
+
+    with tempfile.TemporaryDirectory() as tmp:
+        store = SwarmStore(Path(tmp) / "stall_active.db")
+        created = store.create_swarm(
+            title="Stall Active Test",
+            goal="Catch unresponsive ACTIVE verifier like sw_0f06b951",
+            workers=[{"handle": "verifier", "role": "verifier", "brief": "Verify changes"}],
+        )
+        sid = created["swarm"]["swarm_id"]
+        store.ack_spawn(swarm_id=sid, handle="verifier", chat_path="/u/2/app/verif1234", account_slot="u/2")
+        store.park_member(swarm_id=sid, handle="coordinator")
+
+        # Simulate verifier actively working (BUSY lease): must NOT trigger stall even if updated_at is old
+        old_ts = (datetime.now().astimezone() - timedelta(seconds=400)).isoformat(timespec="seconds")
+        future_lock = (datetime.now().astimezone() + timedelta(seconds=300)).isoformat(timespec="seconds")
+        with store._connect() as conn:
+            conn.execute(
+                "UPDATE swarm_members SET updated_at = ?, locked_until = ? WHERE swarm_id = ? AND handle = 'verifier'",
+                (old_ts, future_lock, sid),
+            )
+        assert store.check_stall(sid, stall_sec=180) is False
+
+        # Now expire verifier's lease so it is stuck ACTIVE with unread mention #1 -> Alert #1 re-pings @verifier
+        with store._connect() as conn:
+            conn.execute(
+                "UPDATE swarm_members SET updated_at = ?, locked_until = '' WHERE swarm_id = ? AND handle = 'verifier'",
+                (old_ts, sid),
+            )
+        assert store.check_stall(sid, stall_sec=180) is True
+        st1 = store.get_swarm_state(swarm_id=sid)
+        last1 = st1["posts"][-1]
+        assert last1["author"] == "monitor"
+        assert last1["mentions"] == ["verifier"]
+        assert "[stall]" in last1["body"] and "#1" in last1["body"]
+
+        # Immediate second check inside cooldown -> must NOT spam
+        assert store.check_stall(sid, stall_sec=180) is False
+
+        # After cooldown elapses with still no reply -> Alert #2 escalates to @coordinator!
+        with store._connect() as conn:
+            conn.execute(
+                "UPDATE swarms SET stall_notified_at = ?, updated_at = ? WHERE id = ?",
+                (old_ts, old_ts, sid),
+            )
+            conn.execute(
+                "UPDATE swarm_members SET updated_at = ? WHERE swarm_id = ? AND handle = 'verifier'",
+                (old_ts, sid),
+            )
+        assert store.check_stall(sid, stall_sec=180) is True
+        st2 = store.get_swarm_state(swarm_id=sid)
+        last2 = st2["posts"][-1]
+        assert last2["author"] == "monitor"
+        assert last2["mentions"] == ["coordinator"]
+        assert "@verifier" in last2["body"]
+
+        # Alert #3 allowed; Alert #4 capped (MAX_STALL_ALERTS = 3)
+        with store._connect() as conn:
+            conn.execute("UPDATE swarms SET stall_notified_at = ?, updated_at = ? WHERE id = ?", (old_ts, old_ts, sid))
+            conn.execute("UPDATE swarm_members SET updated_at = ? WHERE swarm_id = ? AND handle = 'verifier'", (old_ts, sid))
+        assert store.check_stall(sid, stall_sec=180) is True
+        with store._connect() as conn:
+            conn.execute("UPDATE swarms SET stall_notified_at = ?, updated_at = ? WHERE id = ?", (old_ts, old_ts, sid))
+            conn.execute("UPDATE swarm_members SET updated_at = ? WHERE swarm_id = ? AND handle = 'verifier'", (old_ts, sid))
+        assert store.check_stall(sid, stall_sec=180) is False
+
+
+def test_stall_spawning_timeout() -> None:
+    from datetime import datetime, timedelta
+
+    with tempfile.TemporaryDirectory() as tmp:
+        store = SwarmStore(Path(tmp) / "stall_spawn.db")
+        created = store.create_swarm(
+            title="Spawn Timeout Test",
+            goal="Detect worker stuck in SPAWNING",
+            workers=[{"handle": "stuck_worker", "brief": "Do work"}],
+        )
+        sid = created["swarm"]["swarm_id"]
+        store.park_member(swarm_id=sid, handle="coordinator")
+        old_ts = (datetime.now().astimezone() - timedelta(seconds=150)).isoformat(timespec="seconds")
+        with store._connect() as conn:
+            conn.execute(
+                "UPDATE swarm_members SET updated_at = ? WHERE swarm_id = ? AND handle = 'stuck_worker'",
+                (old_ts, sid),
+            )
+        assert store.check_stall(sid, stall_sec=180, spawn_timeout_sec=90) is True
+        st = store.get_swarm_state(swarm_id=sid)
+        assert st["posts"][-1]["mentions"] == ["coordinator"]
+        assert "SPAWNING" in st["posts"][-1]["body"]
+        by_h = {m["handle"]: m for m in st["members"]}
+        assert by_h["coordinator"]["status"] == "ACTIVE"
+
+
+def test_stall_all_waiting_and_dedicated_monitor() -> None:
+    from datetime import datetime, timedelta
+
+    with tempfile.TemporaryDirectory() as tmp:
+        store = SwarmStore(Path(tmp) / "stall_monitor.db")
+        created = store.create_swarm(
+            title="Monitor Test",
+            goal="Wake dedicated @monitor on all-WAITING deadlock",
+            workers=[{"handle": "backend", "brief": "Implement feature"}],
+            include_monitor=True,
+        )
+        sid = created["swarm"]["swarm_id"]
+        by_h = {m["handle"]: m for m in created["members"]}
+        assert "monitor" in by_h and by_h["monitor"]["role"] == "monitor"
+
+        # Spawn and park everyone (backend posts result without @coordinator!)
+        store.ack_spawn(swarm_id=sid, handle="backend", chat_path="/u/1/app/back1234", account_slot="u/1")
+        store.ack_spawn(swarm_id=sid, handle="monitor", chat_path="/u/0/app/mon12345", account_slot="u/0")
+        store.park_member(swarm_id=sid, handle="monitor")
+        store.park_member(swarm_id=sid, handle="coordinator")
+        store.post_message(swarm_id=sid, author_handle="backend", body="Done with backend slice!", kind="update", park=True)
+
+        old_ts = (datetime.now().astimezone() - timedelta(seconds=300)).isoformat(timespec="seconds")
+        with store._connect() as conn:
+            conn.execute("UPDATE swarms SET updated_at = ? WHERE id = ?", (old_ts, sid))
+
+        # Alert #1 wakes dedicated @monitor!
+        assert store.check_all_stalls(stall_sec=180) == 1
+        st = store.get_swarm_state(swarm_id=sid)
+        by_h2 = {m["handle"]: m for m in st["members"]}
+        assert by_h2["monitor"]["status"] == "ACTIVE"
+        assert st["posts"][-1]["mentions"] == ["monitor"]
+        assert "unaddressed:" in st["posts"][-1]["body"]
 
 
 if __name__ == "__main__":
     test_adhoc_delegate_and_parent_wakeup()
     test_bridge_swarm_delegate_endpoint()
-    test_default_open_in_new_window()
+    test_default_single_window_tabs()
+    test_stall_unresponsive_active_member_escalation_and_cap()
+    test_stall_spawning_timeout()
+    test_stall_all_waiting_and_dedicated_monitor()
     print("ALL SWARM TESTS PASSED")
