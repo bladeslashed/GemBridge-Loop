@@ -649,8 +649,11 @@
         if (force) body.force = true;
 
         const resp = await bridgeRequest("/next", "POST", body);
-        if (!resp.ok || resp.offline) {
+        if (resp.offline) {
           return { ok: false, reason: "Bridge offline (run start-bridge.bat)" };
+        }
+        if (!resp.ok) {
+          return { ok: false, reason: resp.data?.error || `Bridge error (${resp.status || "unknown"})` };
         }
 
         const st = resp.data?.status || "IDLE";

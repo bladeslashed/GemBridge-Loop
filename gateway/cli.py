@@ -94,7 +94,7 @@ def _probe_port_state(port: int) -> str:
         with opener.open(f"http://127.0.0.1:{port}/health", timeout=1.0) as resp:
             if resp.status == 200:
                 body = resp.read(512).decode("utf-8", errors="replace")
-                if "task-gateway" in body or "gembridge" in body.lower():
+                if "task-gateway" in body.lower() or "gembridge" in body.lower():
                     return "gembridge"
                 return "other"
     except Exception:
@@ -475,7 +475,8 @@ def _run_up(args: argparse.Namespace) -> int:
                 webbrowser.open(f"http://127.0.0.1:{port}/ui")
             return 2
         if port_state == "other":
-            sys.stderr.write(f"[ERROR] Port {port} on 127.0.0.1 is already in use by another process. Try --port {port + 1}.\n")
+            alt_port = port + 1 if port < 65535 else 8788
+            sys.stderr.write(f"[ERROR] Port {port} on 127.0.0.1 is already in use by another process. Try --port {alt_port}.\n")
             return 2
 
         sub_env = os.environ.copy()
@@ -695,7 +696,8 @@ def _run_up(args: argparse.Namespace) -> int:
             webbrowser.open(f"http://127.0.0.1:{port}/ui")
         return 2
     if port_state == "other":
-        sys.stderr.write(f"[ERROR] Port {port} on 127.0.0.1 is already in use by another process. Try --port {port + 1}.\n")
+        alt_port = port + 1 if port < 65535 else 8788
+        sys.stderr.write(f"[ERROR] Port {port} on 127.0.0.1 is already in use by another process. Try --port {alt_port}.\n")
         return 2
 
     # Resolve tunnel mode: prefer stable Tailscale Funnel over ephemeral cloudflared when Funnel is available

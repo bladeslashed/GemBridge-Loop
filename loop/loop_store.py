@@ -24,6 +24,7 @@ from typing import Any
 
 DEFAULT_DB_PATH = Path(__file__).resolve().parent / "loops.db"
 MAX_VERIFY_OUTPUT_CHARS = 4000
+MAX_CONTINUE_PROMPT_CHARS = 4000
 MAX_HISTORY_RETURNED = 8
 
 
@@ -103,6 +104,7 @@ class LoopStore:
                     stop_reason TEXT NOT NULL DEFAULT '',
                     locked_until TEXT NOT NULL DEFAULT '',
                     sleep_until TEXT NOT NULL DEFAULT '',
+                    continue_prompt TEXT NOT NULL DEFAULT '',
                     created_at TEXT NOT NULL,
                     updated_at TEXT NOT NULL
                 );
@@ -124,7 +126,7 @@ class LoopStore:
                     ON loop_history(loop_id, iteration DESC);
                 """
             )
-            for col in ("locked_until", "sleep_until"):
+            for col in ("locked_until", "sleep_until", "continue_prompt"):
                 try:
                     conn.execute(f"ALTER TABLE loops ADD COLUMN {col} TEXT NOT NULL DEFAULT ''")
                 except sqlite3.OperationalError:
@@ -211,6 +213,7 @@ class LoopStore:
             "stop_reason": row["stop_reason"],
             "locked_until": row["locked_until"] if "locked_until" in row.keys() else "",
             "sleep_until": row["sleep_until"] if "sleep_until" in row.keys() else "",
+            "continue_prompt": row["continue_prompt"] if "continue_prompt" in row.keys() else "",
             "created_at": row["created_at"],
             "updated_at": row["updated_at"],
         }
@@ -254,6 +257,7 @@ class LoopStore:
         cwd: str = "",
         max_iterations: int | None = None,
         scratchpad: str = "",
+        continue_prompt: str = "",
     ) -> dict[str, Any]:
         mode_clean = (mode or "goal").strip().lower()
         if mode_clean not in ("goal", "open"):
@@ -283,8 +287,8 @@ class LoopStore:
                     id, mode, title, goal, instructions, criteria_json,
                     verify_cmd, verify_timeout_sec, cwd, status, iteration,
                     max_iterations, last_summary, next_step, scratchpad,
-                    created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'ACTIVE', 0, ?, '', '', ?, ?, ?)
+                    continue_prompt, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'ACTIVE', 0, ?, '', '', ?, ?, ?, ?)
                 """,
                 (
                     loop_id,
@@ -298,6 +302,7 @@ class LoopStore:
                     cwd_clean,
                     max_iter,
                     (scratchpad or "").strip(),
+                    (continue_prompt or "").replace("\x00", "").strip()[:MAX_CONTINUE_PROMPT_CHARS],
                     now,
                     now,
                 ),
@@ -329,6 +334,7 @@ class LoopStore:
         run_verify: bool = True,
         mark_goal_done: bool = False,
         sleep_minutes: int = 0,
+        continue_prompt: str | None = None,
     ) -> dict[str, Any]:
         # Phase 1: Read current loop row in a short transaction so we never hold a
         # SQLite read snapshot open across a slow verify_cmd subprocess (which would
@@ -400,6 +406,12 @@ class LoopStore:
             hist_verify_output: str = ran_verify_output if ran_verify else ""
 
             new_scratchpad = row["scratchpad"] if scratchpad is None else scratchpad
+            cur_prompt = row["continue_prompt"] if "continue_prompt" in row.keys() else ""
+            new_continue_prompt = (
+                cur_prompt
+                if continue_prompt is None
+                else str(continue_prompt).replace("\x00", "").strip()[:MAX_CONTINUE_PROMPT_CHARS]
+            )
             summary_clean = (summary or "").strip()
             next_step_clean = (next_step or "").strip()
             now = _utc_now()
@@ -489,6 +501,7 @@ class LoopStore:
                     stop_reason = ?,
                     locked_until = '',
                     sleep_until = ?,
+                    continue_prompt = ?,
                     updated_at = ?
                 WHERE id = ?
                 """,
@@ -503,6 +516,7 @@ class LoopStore:
                     verify_output,
                     stop_reason,
                     sleep_until,
+                    new_continue_prompt,
                     now,
                     row["id"],
                 ),
@@ -654,6 +668,22 @@ class LoopStore:
         data["status"] = "SLEEPING"
         data["sleep_minutes"] = mins
         data["sleep_reason"] = (reason or "").strip()
+        return data
+
+    def set_continue_prompt(self, *, loop_id: str | None = None, continue_prompt: str = "") -> dict[str, Any]:
+        now = _utc_now()
+        prompt_clean = str(continue_prompt or "").replace("\x00", "").strip()[:MAX_CONTINUE_PROMPT_CHARS]
+        with self._connect() as conn:
+            row = self._resolve_loop_row(conn, loop_id, active_only=(loop_id is None))
+            if row is None:
+                return {"ok": False, "status": "NOT_FOUND", "error": "No matching loop found."}
+            conn.execute(
+                "UPDATE loops SET continue_prompt = ?, updated_at = ? WHERE id = ?",
+                (prompt_clean, now, row["id"]),
+            )
+            updated = conn.execute("SELECT * FROM loops WHERE id = ?", (row["id"],)).fetchone()
+        data = self._row_to_dict(updated)
+        data["ok"] = True
         return data
 
     def clear_sleep(self, *, loop_id: str | None = None) -> dict[str, Any]:

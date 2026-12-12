@@ -165,10 +165,18 @@ def _validate_workspace_path(
     # Pre-resolve symlink / junction inspection for components inside workspace
     if require_file and cfg.is_link_or_junction(cand):
         raise PermissionError(f"Refusing symlink/junction in {label}: {raw_path}")
+    rel_raw: Path | None = None
     try:
         rel_raw = cand.relative_to(ws_root)
     except ValueError:
-        rel_raw = None
+        if os.name == "nt":
+            cand_norm = os.path.normcase(os.path.abspath(str(cand)))
+            ws_norm = os.path.normcase(os.path.abspath(str(ws_root)))
+            ws_prefix = ws_norm if ws_norm.endswith(os.sep) else (ws_norm + os.sep)
+            if cand_norm == ws_norm:
+                rel_raw = Path(".")
+            elif cand_norm.startswith(ws_prefix):
+                rel_raw = Path(os.path.abspath(str(cand))[len(ws_prefix) :])
     if rel_raw is not None:
         cur = ws_root
         for seg in rel_raw.parts:
@@ -434,7 +442,7 @@ def render_board(conn: sqlite3.Connection) -> Path:
     lines.append("")
     content = "\n".join(lines)
     BOARD_PATH.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path = BOARD_PATH.parent / f".{BOARD_PATH.name}.{os.getpid()}.tmp"
+    tmp_path = BOARD_PATH.parent / f".{BOARD_PATH.name}.{os.getpid()}.{secrets.token_hex(4)}.tmp"
     try:
         with open(tmp_path, "w", encoding="utf-8", newline="\n") as fh:
             fh.write(content)

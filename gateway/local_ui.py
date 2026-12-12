@@ -554,7 +554,7 @@ def build_local_ui_routes(
                 and isinstance(res, dict)
                 and res.get("ok", True)
                 and isinstance(res.get("servers"), list)
-                and (req_mode == "catalog" or req_ro is True)
+                and (req_mode in ("direct", "catalog") or isinstance(req_ro, bool))
             ):
                 patch: dict[str, Any] = {}
                 if req_mode in ("direct", "catalog"):

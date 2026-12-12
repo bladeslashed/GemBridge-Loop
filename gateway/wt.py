@@ -333,7 +333,9 @@ def _bind_session(session_id: str, repo: Path, branch: str, wt_path: str) -> Non
         text=True,
         encoding="utf-8",
         errors="replace",
+        env=_git_subprocess_env(repo),
         timeout=20,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
     )
     if proc.returncode != 0:
         detail = (proc.stderr or proc.stdout).strip()

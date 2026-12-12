@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "GemBridge Loop Driver",
-  "version": "0.4.8",
+  "version": "0.4.9",
   "description": "Automatically continues multiple concurrent gembridge-loop sessions across Gemini Web tabs and accounts.",
   "permissions": ["storage", "activeTab", "scripting", "alarms", "tabs"],
   "host_permissions": [

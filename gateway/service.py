@@ -661,7 +661,7 @@ def render_service(
     ephemeral, eph_msg = is_ephemeral_python()
     if plat in ("win32", "windows"):
         ps, env_vars = render_windows_task_script(resolved_home, task_name=clean_name)
-        env_lines = [f"$env:{k} = '{v}'" for k, v in env_vars.items()]
+        env_lines = [f"$env:{k} = '{v.replace(chr(39), chr(39) * 2)}'" for k, v in env_vars.items()]
         content = "# PowerShell Windows Scheduled Task definition (env-var safe)\n" + "\n".join(env_lines) + "\n" + ps + "\n"
         res: dict[str, Any] = {
             "ok": True,

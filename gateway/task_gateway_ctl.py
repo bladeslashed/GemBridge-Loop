@@ -677,13 +677,22 @@ def stop(ctx: CtlContext) -> None:
         return
 
     try:
-        data = json.loads(ctx.pid_file.read_text(encoding="utf-8"))
+        raw_data = json.loads(ctx.pid_file.read_text(encoding="utf-8"))
+        data = raw_data if isinstance(raw_data, dict) else {}
     except Exception:
         data = {}
 
-    sup_pid = int(data.get("supervisor_pid") or 0)
-    srv_pid = int(data.get("server_pid") or 0)
-    tunnel_pid = int(data.get("tunnel_pid") or 0)
+    def _safe_pid(val: object) -> int:
+        if isinstance(val, bool) or val is None:
+            return 0
+        try:
+            return max(0, int(val))
+        except (TypeError, ValueError):
+            return 0
+
+    sup_pid = _safe_pid(data.get("supervisor_pid"))
+    srv_pid = _safe_pid(data.get("server_pid"))
+    tunnel_pid = _safe_pid(data.get("tunnel_pid"))
     launcher = str(data.get("launcher") or "")
 
     if not singleton_held:

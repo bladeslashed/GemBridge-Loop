@@ -374,6 +374,98 @@ def test_string_coercion_and_concurrent_verify() -> None:
         assert res_o["ok"] is True
 
 
+def test_per_loop_continue_prompt_and_precedence() -> None:
+    from http.server import ThreadingHTTPServer
+    import threading
+    import urllib.request
+    from bridge_server import BridgeHandler
+    from server import _handle_tool_call
+
+    with tempfile.TemporaryDirectory() as tmp:
+        db = Path(tmp) / "prompts.db"
+        store = LoopStore(db)
+        l_custom = store.start_loop(
+            mode="open",
+            title="Custom Prompt Loop",
+            continue_prompt="Run physics audit for {loop_id}",
+            cwd=tmp,
+        )["loop_id"]
+        l_default = store.start_loop(mode="open", title="Default Prompt Loop", cwd=tmp)["loop_id"]
+
+        assert store.get_status(loop_id=l_custom, claim_lease_sec=0)["continue_prompt"] == "Run physics audit for {loop_id}"
+        assert store.get_status(loop_id=l_default, claim_lease_sec=0)["continue_prompt"] == ""
+
+        # Checkpoint omitting continue_prompt preserves existing override; empty string clears it
+        cp_keep = _handle_tool_call(store, "checkpoint", {"loop_id": l_custom, "summary": "keep"})
+        assert cp_keep["isError"] is False
+        assert json.loads(cp_keep["content"][0]["text"])["continue_prompt"] == "Run physics audit for {loop_id}"
+
+        class TestHandler(BridgeHandler):
+            pass
+
+        TestHandler.store = store
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), TestHandler)
+        port = srv.server_address[1]
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            def req(path: str, method: str = "GET", body: dict | None = None) -> dict:
+                data = json.dumps(body).encode("utf-8") if body is not None else None
+                r = urllib.request.Request(
+                    f"http://127.0.0.1:{port}{path}",
+                    data=data,
+                    method=method,
+                    headers={"Content-Type": "application/json"} if data else {},
+                )
+                with urllib.request.urlopen(r, timeout=5) as resp:
+                    return json.loads(resp.read().decode("utf-8"))
+
+            # GET /loops includes continue_prompt per loop
+            snap = req("/loops")
+            by_id = {x["loop_id"]: x for x in snap["loops"]}
+            assert by_id[l_custom]["continue_prompt"] == "Run physics audit for {loop_id}"
+            assert by_id[l_default]["continue_prompt"] == ""
+
+            # Precedence 1: per-loop override beats global default prompt
+            n_custom = req("/next", "POST", {"loop_id": l_custom, "prompt": "Global baseline {loop_id}"})
+            assert n_custom["prompt_source"] == "loop"
+            assert n_custom["prompt"] == f"Run physics audit for {l_custom}"
+
+            # Precedence 2: loop without override uses global default prompt
+            n_global = req("/next", "POST", {"loop_id": l_default, "prompt": "Global baseline {loop_id}"})
+            assert n_global["prompt_source"] == "global"
+            assert n_global["prompt"] == f"Global baseline {l_default}"
+
+            # Precedence 3: neither set falls back to built-in default
+            n_builtin = req("/next", "POST", {"loop_id": l_default})
+            assert n_builtin["prompt_source"] == "default"
+            assert l_default in n_builtin["prompt"]
+
+            # POST /prompt updates per-loop override (even without {loop_id}, targeted suffix is appended)
+            upd = req("/prompt", "POST", {"loop_id": l_default, "continue_prompt": "Focus on UI tests"})
+            assert upd["ok"] is True
+            assert upd["continue_prompt"] == "Focus on UI tests"
+            n_upd = req("/next", "POST", {"loop_id": l_default, "prompt": "Global baseline"})
+            assert n_upd["prompt_source"] == "loop"
+            assert n_upd["prompt"] == f"Focus on UI tests (loop_id: {l_default})"
+
+            # POST /prompt with empty string resets back to global default
+            clr = req("/prompt", "POST", {"loop_id": l_default, "continue_prompt": ""})
+            assert clr["ok"] is True
+            assert clr["continue_prompt"] == ""
+            n_clr = req("/next", "POST", {"loop_id": l_default, "prompt": "Global baseline"})
+            assert n_clr["prompt_source"] == "global"
+            assert n_clr["prompt"] == f"Global baseline (loop_id: {l_default})"
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+        # Checkpoint with empty continue_prompt clears override via MCP
+        cp_clr = _handle_tool_call(store, "checkpoint", {"loop_id": l_custom, "summary": "reset", "continue_prompt": ""})
+        assert cp_clr["isError"] is False
+        assert json.loads(cp_clr["content"][0]["text"])["continue_prompt"] == ""
+
+
 if __name__ == "__main__":
     test_goal_mode_and_resume()
     test_open_mode_unlimited_and_stop()
@@ -383,4 +475,5 @@ if __name__ == "__main__":
     test_atomic_lease_and_null_mcp_args()
     test_run_verify_false_blocks_stale_done()
     test_string_coercion_and_concurrent_verify()
+    test_per_loop_continue_prompt_and_precedence()
     print("ALL TESTS PASSED")

@@ -139,15 +139,24 @@ def extract_code_outline(path: Path, text: str, *, max_symbols: int = 200) -> di
                         break
     elif ext in (".md", ".mdx", ".markdown"):
         parser = "markdown"
-        in_fence = False
+        fence_char = ""
+        fence_len = 0
         for idx, ln in enumerate(lines, 1):
             if len(symbols) >= max_symbols:
                 break
             st = ln.lstrip()
-            if st.startswith(("```", "~~~")):
-                in_fence = not in_fence
-                continue
-            if in_fence:
+            if not fence_char:
+                fm = re.match(r"^(`{3,}|~{3,})(.*)$", st)
+                if fm:
+                    marker, info = fm.group(1), fm.group(2)
+                    if marker[0] == "~" or "`" not in info:
+                        fence_char = marker[0]
+                        fence_len = len(marker)
+                        continue
+            else:
+                if re.match(rf"^{re.escape(fence_char)}{{{fence_len},}}\s*$", st):
+                    fence_char = ""
+                    fence_len = 0
                 continue
             m = re.match(r"^(#{1,6})\s+(.+?)\s*#*\s*$", ln)
             if m:
@@ -269,14 +278,32 @@ def find_closest_patch_hint(text: str, target: str, *, max_file_chars: int = 104
     return f"Closest match near L{best_start + 1}-L{end_line} ({pct}% similar):\n{preview}"
 
 
-def _expand_braces(pat: str) -> list[str]:
-    m = _BRACE_RE.search(pat)
-    if not m:
-        return [pat]
-    alts = [a.strip() for a in m.group(1).split(",") if a.strip()][:16]
-    if not alts:
-        return [pat]
-    return [f"{pat[:m.start()]}{a}{pat[m.end():]}" for a in alts]
+def _expand_braces(pat: str, max_variants: int = 64) -> list[str]:
+    results = [pat]
+    for _ in range(8):
+        next_results: list[str] = []
+        changed = False
+        for item in results:
+            m = _BRACE_RE.search(item)
+            if not m:
+                next_results.append(item)
+                continue
+            alts = [a.strip() for a in m.group(1).split(",") if a.strip()][:16]
+            if not alts:
+                next_results.append(item)
+                continue
+            changed = True
+            prefix, suffix = item[: m.start()], item[m.end() :]
+            for a in alts:
+                next_results.append(f"{prefix}{a}{suffix}")
+                if len(next_results) >= max_variants:
+                    break
+            if len(next_results) >= max_variants:
+                break
+        results = next_results
+        if not changed or len(results) >= max_variants:
+            break
+    return results
 
 
 def _compile_glob_variants(raw_pat: str) -> tuple[bool, list[str], bool]:

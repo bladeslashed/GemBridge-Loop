@@ -307,7 +307,7 @@ def _try_parse_standard_verify_string(cmd: str) -> tuple[str, list[str]] | None:
         return "python_check", ["ruff", *rest]
     if head in ("mypy", "mypy.exe"):
         return "python_check", ["mypy", *rest]
-    if head in ("python", "python3", "python.exe", "py", "py.exe") and len(rest) >= 2 and rest[0] == "-m":
+    if re.fullmatch(r"(?:python(?:3(?:\.\d+)?)?|py)(?:\.exe)?", head) and len(rest) >= 2 and rest[0] == "-m":
         mod = rest[1]
         if mod == "pytest":
             return "pytest", rest[2:]

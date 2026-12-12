@@ -24,6 +24,7 @@ import secrets
 import shutil
 import subprocess
 import sys
+import urllib.parse
 
 if hasattr(sys.stdout, "reconfigure"):
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
@@ -325,6 +326,10 @@ def main(argv: list[str] | None = None) -> None:
             f"[ERROR] Refusing to expose filesystem root or user home directory ({workspace_root}) as workspace root. "
             "Pick a dedicated code project or projects parent directory instead."
         )
+    if cfg.is_os_protected_system_path(workspace_root):
+        raise SystemExit(
+            f"[ERROR] Refusing protected OS system directory ({workspace_root}) as workspace root."
+        )
     if not args.allow_self_workspace and os.path.normcase(str(workspace_root)) == os.path.normcase(str(REPO_ROOT.resolve())):
         raise SystemExit(
             f"[ACTION REQUIRED] Target --workspace ({workspace_root}) points to GemBridge itself.\n"
@@ -397,7 +402,7 @@ def main(argv: list[str] | None = None) -> None:
         "LSM_PUBLIC_URL": lsm_url or "https://lsm.example.com",
         "CF_TUNNEL_ID": "YOUR-CLOUDFLARE-TUNNEL-UUID",
         "CF_CREDENTIALS_FILE": str(Path.home() / ".cloudflared" / "YOUR-TUNNEL-UUID.json"),
-        "CF_HOSTNAME": (lsm_url.replace("https://", "").replace("http://", "").split("/")[0] if lsm_url else "lsm.example.com"),
+        "CF_HOSTNAME": ((urllib.parse.urlparse(lsm_url).hostname or "lsm.example.com") if lsm_url else "lsm.example.com"),
     }
 
     gen_dir = home_dir / "generated"

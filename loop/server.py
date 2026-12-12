@@ -83,6 +83,10 @@ TOOLS: list[dict[str, Any]] = [
                     "type": "string",
                     "description": "Initial persistent working notes carried across turns.",
                 },
+                "continue_prompt": {
+                    "type": "string",
+                    "description": "Optional per-loop continuation message override (supports {loop_id}; empty falls back to global default).",
+                },
             },
         },
         "annotations": {
@@ -139,6 +143,10 @@ TOOLS: list[dict[str, Any]] = [
                     "minimum": 0,
                     "maximum": 720,
                     "description": "Optional cooldown in minutes before the next scheduled tick should resume (e.g. 30-60 while a long training run executes).",
+                },
+                "continue_prompt": {
+                    "type": "string",
+                    "description": "Optional per-loop continuation message override (omit to keep current; pass empty string to reset to global default).",
                 },
             },
         },
@@ -292,6 +300,7 @@ def _handle_tool_call(store: LoopStore, name: str, args: dict[str, Any]) -> dict
                 cwd=args.get("cwd") or "",
                 max_iterations=_opt_int_arg(args, "max_iterations"),
                 scratchpad=args.get("scratchpad") or "",
+                continue_prompt=args.get("continue_prompt") or "",
             )
         elif name == "checkpoint":
             data = store.checkpoint_loop(
@@ -303,6 +312,7 @@ def _handle_tool_call(store: LoopStore, name: str, args: dict[str, Any]) -> dict
                 run_verify=_bool_arg(args, "run_verify", True),
                 mark_goal_done=_bool_arg(args, "mark_goal_done", False),
                 sleep_minutes=_int_arg(args, "sleep_minutes", 0),
+                continue_prompt=args.get("continue_prompt") if "continue_prompt" in args else None,
             )
         elif name == "status":
             data = store.get_status(

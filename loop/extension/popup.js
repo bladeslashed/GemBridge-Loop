@@ -139,6 +139,42 @@ function sendToTab(tabId, msg) {
 let cachedLoops = [];
 let currentTab = null;
 let currentPath = "";
+let activePromptTargetId = "";
+let lastBridgeOffline = true;
+
+function syncLoopPromptEditor(targetLoopId, offline = false) {
+  const loopPromptEl = document.getElementById("loopPrompt");
+  const targetSpan = document.getElementById("loopPromptTarget");
+  const saveLoopBtn = document.getElementById("saveLoopPromptBtn");
+  const clearLoopBtn = document.getElementById("clearLoopPromptBtn");
+  if (!loopPromptEl) return;
+
+  const lp = targetLoopId ? cachedLoops.find((l) => l.loop_id === targetLoopId) || null : null;
+  const targetChanged = targetLoopId !== activePromptTargetId;
+  activePromptTargetId = lp ? lp.loop_id : "";
+
+  if (!lp || offline) {
+    if (targetSpan) targetSpan.textContent = "(select or bind a loop)";
+    loopPromptEl.disabled = true;
+    if (document.activeElement !== loopPromptEl || targetChanged) {
+      loopPromptEl.value = "";
+    }
+    if (saveLoopBtn) saveLoopBtn.disabled = true;
+    if (clearLoopBtn) clearLoopBtn.disabled = true;
+    return;
+  }
+
+  const customMsg = String(lp.continue_prompt || "").trim();
+  if (targetSpan) {
+    targetSpan.textContent = `(${lp.loop_id}${customMsg ? " · custom" : " · global default"})`;
+  }
+  loopPromptEl.disabled = false;
+  if (document.activeElement !== loopPromptEl || targetChanged) {
+    loopPromptEl.value = customMsg;
+  }
+  if (saveLoopBtn) saveLoopBtn.disabled = false;
+  if (clearLoopBtn) clearLoopBtn.disabled = !customMsg;
+}
 
 async function refresh() {
   const badge = document.getElementById("bridgeBadge");
@@ -177,9 +213,10 @@ async function refresh() {
   }
 
   cachedLoops = Array.isArray(loopsResp.data?.loops) ? loopsResp.data.loops : [];
+  lastBridgeOffline = !loopsResp.ok || Boolean(loopsResp.offline);
   const loopById = new Map(cachedLoops.map((l) => [l.loop_id, l]));
   const thisBinding = currentPath ? bindings[currentPath] || null : null;
-  const thisBoundLoop = thisBinding?.loopId ? loopById.get(thisBinding.loopId) || null : null;
+  const thisBoundLoop = thisBinding?.enabled && thisBinding?.loopId ? loopById.get(thisBinding.loopId) || null : null;
 
   if (!loopsResp.ok || loopsResp.offline) {
     badge.textContent = "Offline";
@@ -237,6 +274,12 @@ async function refresh() {
   } else {
     loopSelect.value = "";
   }
+
+  const promptTargetId =
+    thisBoundLoop?.loop_id ||
+    (loopSelect.value && loopById.has(loopSelect.value) ? loopSelect.value : "") ||
+    (cachedLoops.length === 1 ? cachedLoops[0].loop_id : "");
+  syncLoopPromptEditor(promptTargetId, lastBridgeOffline);
 
   const isAttached = Boolean(thisBinding && thisBinding.enabled);
   const realChat = onGemini && isRealChatPath(currentPath);
@@ -308,6 +351,7 @@ async function refresh() {
         item.className = "binding-item";
 
         const titleText = lp?.title || b.title || b.loopId || "Auto (unclaimed)";
+        const customBadge = lp?.continue_prompt ? '<span class="pill">custom msg</span>' : "";
         const statusText = lp ? `${lp.status} · #${lp.iteration}` : b.loopId ? "ended" : "waiting";
         const isCurrent = normPath === currentPath;
 
@@ -315,7 +359,7 @@ async function refresh() {
           <div class="binding-meta">
             <div class="binding-title">${escapeHtml(titleText)}</div>
             <div class="binding-sub">
-              <span class="pill">${escapeHtml(parseAccountTag(normPath))}</span>${escapeHtml(shortChatId(normPath))}${isCurrent ? " (here)" : ""} · ${escapeHtml(statusText)}
+              <span class="pill">${escapeHtml(parseAccountTag(normPath))}</span>${customBadge}${escapeHtml(shortChatId(normPath))}${isCurrent ? " (here)" : ""} · ${escapeHtml(statusText)}
             </div>
           </div>
           <div class="binding-actions"></div>
@@ -401,8 +445,9 @@ async function refresh() {
 }
 
 document.getElementById("loopSelect").addEventListener("change", async (e) => {
-  if (!currentPath) return;
   const selectedId = String(e.target.value || "").trim();
+  syncLoopPromptEditor(selectedId || (cachedLoops.length === 1 ? cachedLoops[0].loop_id : ""), lastBridgeOffline);
+  if (!currentPath) return;
   const bindings = await getBindings();
   if (bindings[currentPath]?.enabled) {
     const lp = cachedLoops.find((l) => l.loop_id === selectedId);
@@ -454,20 +499,55 @@ document.getElementById("nudgeBtn").addEventListener("click", async () => {
   setActionMsg(res.ok ? "Sent!" : res.reason || "Could not send.");
 });
 
+document.getElementById("saveLoopPromptBtn").addEventListener("click", async () => {
+  if (!activePromptTargetId) {
+    setActionMsg("Select or bind a loop first.");
+    return;
+  }
+  const el = document.getElementById("loopPrompt");
+  const val = String(el?.value || "").trim();
+  const res = await bridgeRequest("/prompt", "POST", {
+    loop_id: activePromptTargetId,
+    continue_prompt: val
+  });
+  if (!res.ok || !res.data?.ok) {
+    setActionMsg(res.offline ? "Bridge offline — could not save." : (res.data?.error || res.error || "Failed to save loop message."));
+    return;
+  }
+  setActionMsg(val ? `Saved custom message for ${activePromptTargetId}.` : `Cleared override for ${activePromptTargetId} (using global default).`);
+  await refresh();
+});
+
+document.getElementById("clearLoopPromptBtn").addEventListener("click", async () => {
+  if (!activePromptTargetId) return;
+  const res = await bridgeRequest("/prompt", "POST", {
+    loop_id: activePromptTargetId,
+    continue_prompt: ""
+  });
+  if (!res.ok || !res.data?.ok) {
+    setActionMsg(res.offline ? "Bridge offline — could not reset." : (res.data?.error || res.error || "Failed to reset loop message."));
+    return;
+  }
+  const el = document.getElementById("loopPrompt");
+  if (el) el.value = "";
+  setActionMsg(`${activePromptTargetId} now uses global default.`);
+  await refresh();
+});
+
 document.getElementById("savePromptBtn").addEventListener("click", async () => {
   const promptEl = document.getElementById("continuePrompt");
   const val = String(promptEl?.value || "").trim();
   const toSave = !val || val === DEFAULT_PROMPT ? "" : val;
   await chrome.storage.local.set({ continuePrompt: toSave });
   if (promptEl) promptEl.value = toSave || DEFAULT_PROMPT;
-  setActionMsg(toSave ? "Custom loop message saved." : "Using default loop message.");
+  setActionMsg(toSave ? "Global default message saved." : "Using built-in global default.");
 });
 
 document.getElementById("resetPromptBtn").addEventListener("click", async () => {
   const promptEl = document.getElementById("continuePrompt");
   await chrome.storage.local.set({ continuePrompt: "" });
   if (promptEl) promptEl.value = DEFAULT_PROMPT;
-  setActionMsg("Reset to default loop message.");
+  setActionMsg("Reset global default message.");
 });
 
 document.getElementById("stopBtn").addEventListener("click", async () => {

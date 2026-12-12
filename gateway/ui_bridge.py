@@ -45,6 +45,16 @@ from .security import (
 _LOCAL_NO_STORE = {"Cache-Control": "no-store"}
 
 
+def _parse_bool(raw: Any, default: bool = False) -> bool:
+    if raw is None:
+        return default
+    if isinstance(raw, bool):
+        return raw
+    if isinstance(raw, str):
+        return raw.strip().lower() in ("1", "true", "yes", "on")
+    return bool(raw)
+
+
 def _validate_candidate_root_dir(
     ctx: GatewayContext,
     raw_dir: str,
@@ -111,15 +121,15 @@ def _ui_update_config(ctx: GatewayContext, payload: dict[str, Any]) -> dict[str,
         new_setup_req: bool | None = None
 
         if "allow_broad_roots" in payload and payload["allow_broad_roots"] is not None:
-            new_broad = bool(payload["allow_broad_roots"])
+            new_broad = _parse_bool(payload["allow_broad_roots"])
             env_updates["TASK_GATEWAY_ALLOW_BROAD_ROOTS"] = "1" if new_broad else "0"
 
         if "allow_desktop_handoff" in payload and payload["allow_desktop_handoff"] is not None:
-            new_desktop_handoff = bool(payload["allow_desktop_handoff"])
+            new_desktop_handoff = _parse_bool(payload["allow_desktop_handoff"])
             env_updates["TASK_GATEWAY_ALLOW_DESKTOP_HANDOFF"] = "1" if new_desktop_handoff else "0"
 
         if "allow_clipboard_read" in payload and payload["allow_clipboard_read"] is not None:
-            new_clipboard_read = bool(payload["allow_clipboard_read"])
+            new_clipboard_read = _parse_bool(payload["allow_clipboard_read"])
             env_updates["TASK_GATEWAY_ALLOW_CLIPBOARD_READ"] = "1" if new_clipboard_read else "0"
 
         eff_broad = bool(snap.get("allow_broad_roots", False)) if new_broad is None else new_broad
@@ -327,8 +337,8 @@ async def _ui_hub_import(ctx: GatewayContext, payload: dict[str, Any]) -> dict[s
     names_raw = payload.get("names")
     names = [str(n) for n in names_raw] if isinstance(names_raw, list) else None
     mode = str(payload.get("mode") or "auto").strip().lower()
-    read_only = bool(payload.get("read_only", False))
-    keep_alive = bool(payload.get("keep_alive", False))
+    read_only = _parse_bool(payload.get("read_only"), False)
+    keep_alive = _parse_bool(payload.get("keep_alive"), False)
     import_async = getattr(ctx.mcp_hub, "import_from_source_async", None)
     if callable(import_async):
         res = await import_async(
@@ -360,7 +370,8 @@ async def _ui_hub_import(ctx: GatewayContext, payload: dict[str, Any]) -> dict[s
 
 async def _ui_hub_batch(ctx: GatewayContext, payload: dict[str, Any]) -> dict[str, Any]:
     action = str(payload.get("action") or "optimize_smart").strip().lower()
-    threshold = int(payload.get("threshold", 10))
+    raw_thresh = payload.get("threshold", 10)
+    threshold = max(1, min(200, 10 if (raw_thresh is None or isinstance(raw_thresh, bool)) else int(raw_thresh)))
     if action == "optimize_smart":
         return ctx.mcp_hub.optimize_modes(strategy="smart", threshold=threshold)
     if action == "all_catalog":
@@ -665,7 +676,7 @@ def build_ui_bridge(ctx: GatewayContext) -> list[Route]:
             return JSONResponse({"ok": False, "error": "public_url must not contain control characters"}, status_code=400, headers=_LOCAL_NO_STORE)
         if pub and not pub.startswith(("https://", "http://")):
             return JSONResponse({"ok": False, "error": "public_url must start with https:// or http://"}, status_code=400, headers=_LOCAL_NO_STORE)
-        persist = bool(body.get("persist", False))
+        persist = _parse_bool(body.get("persist"), False)
 
         def _apply() -> None:
             with ctx.ui_config_lock:
@@ -693,14 +704,18 @@ def build_ui_bridge(ctx: GatewayContext) -> list[Route]:
         if blocked is not None:
             return blocked
         ttl_sec = 120
-        raw_body = await request.body()
-        if raw_body and raw_body.strip():
+        try:
+            body = await _read_json_body(request, max_bytes=16 * 1024)
+        except Exception:
+            return JSONResponse({"ok": False, "error": "Invalid JSON body"}, status_code=400, headers=_LOCAL_NO_STORE)
+        if isinstance(body, dict) and "ttl_sec" in body and body["ttl_sec"] is not None:
             try:
-                body = json.loads(raw_body.decode("utf-8"))
-                if isinstance(body, dict) and "ttl_sec" in body and body["ttl_sec"] is not None:
-                    ttl_sec = max(30, min(300, int(body["ttl_sec"])))
+                raw_ttl = body["ttl_sec"]
+                if isinstance(raw_ttl, bool):
+                    raise ValueError("ttl_sec must be an integer")
+                ttl_sec = max(30, min(300, int(raw_ttl)))
             except Exception:
-                return JSONResponse({"ok": False, "error": "Invalid JSON body"}, status_code=400, headers=_LOCAL_NO_STORE)
+                return JSONResponse({"ok": False, "error": "Invalid ttl_sec"}, status_code=400, headers=_LOCAL_NO_STORE)
         try:
             res = await asyncio.to_thread(ctx.oauth_store.create_pairing_code, ttl_sec=ttl_sec)
         except Exception as exc:

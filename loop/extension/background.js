@@ -463,9 +463,9 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
   const path = String(msg.path || "/loops");
   const method = String(msg.method || "GET").toUpperCase();
   fetchBridge(path, method, msg.body || null).then((resp) => {
-    if (!resp.ok || resp.offline) {
+    if (resp.offline) {
       updateActionVisual("OFFLINE", true, 0);
-    } else if (path === "/loops" && resp.data?.status) {
+    } else if (path === "/loops" && resp.ok && resp.data?.status) {
       const cnt = Array.isArray(resp.data.loops) ? resp.data.loops.length : 0;
       updateActionVisual(resp.data.status, false, cnt);
     }

@@ -108,6 +108,18 @@ class _NoRedirectLocal(urllib.request.HTTPRedirectHandler):
 def build_rest_routes(ctx: GatewayContext) -> tuple[list[Route], dict[str, Any]]:
     """Return `(routes, mcp_handlers)` bound strictly to `ctx`."""
 
+    def _parse_bool_flag(raw: Any, default: bool = False) -> bool:
+        if raw is None:
+            return default
+        if isinstance(raw, bool):
+            return raw
+        return str(raw).strip().lower() in ("1", "true", "yes", "on")
+
+    def _parse_int_opt(raw: Any, default: int) -> int:
+        if raw is None or isinstance(raw, bool):
+            return default
+        return int(raw)
+
     async def handle_health(request: Request) -> JSONResponse:
         auth = request.headers.get("authorization", "").strip()
         setup_req = ctx.runtime.is_setup_required()
@@ -424,10 +436,10 @@ def build_rest_routes(ctx: GatewayContext) -> tuple[list[Route], dict[str, Any]]
                             pattern=pat,
                             path_raw=str(q.get("path", ".") or "."),
                             glob_pat=str(q.get("glob", "") or "").strip(),
-                            max_results=max(1, min(100, int(q.get("max_results", 30) or 30))),
+                            max_results=max(1, min(100, _parse_int_opt(q.get("max_results"), 30))),
                             output_mode=str(q.get("output_mode", "content") or "content"),
-                            context_lines=int(q.get("context_lines", 0) or 0),
-                            case_sensitive=bool(q.get("case_sensitive", True)),
+                            context_lines=_parse_int_opt(q.get("context_lines"), 0),
+                            case_sensitive=_parse_bool_flag(q.get("case_sensitive"), True),
                         )
                         return {"index": idx, "type": "search", "pattern": ctx.redact(pat)[:120], **res}
                     if qtype == "glob":
@@ -588,7 +600,7 @@ def build_rest_routes(ctx: GatewayContext) -> tuple[list[Route], dict[str, Any]]
             pattern = str(body.get("pattern", "")).strip()
             if not pattern or "\x00" in pattern:
                 return _error_json(ctx, 400, "pattern is required (e.g. '**/*.py' or 'src/**/*.{ts,tsx}')")
-            max_results = max(1, min(ctx.max_glob_results, int(body.get("max_results", 200))))
+            max_results = max(1, min(ctx.max_glob_results, _parse_int_opt(body.get("max_results"), 200)))
             resolved, rel, base_root, root_prefix = resolve_workspace_path_with_root(
                 ctx, str(body.get("path", ".")), must_exist=True
             )
@@ -625,7 +637,7 @@ def build_rest_routes(ctx: GatewayContext) -> tuple[list[Route], dict[str, Any]]
         ip = _client_ip(ctx, request)
         try:
             body = await _read_json_body(request, max_bytes=ctx.max_request_body_bytes)
-            max_symbols = max(1, min(500, int(body.get("max_symbols", 200))))
+            max_symbols = max(1, min(500, _parse_int_opt(body.get("max_symbols"), 200)))
             resolved, rel = resolve_workspace_path(ctx, str(body.get("path", "")), must_exist=True, reject_links=True)
             if not resolved.is_file():
                 return _error_json(ctx, 400, "Target path is not a regular file")
@@ -692,9 +704,9 @@ def build_rest_routes(ctx: GatewayContext) -> tuple[list[Route], dict[str, Any]]
                         results.append({"ok": False, "path": raw_p, "error": f"batch line budget ({ctx.max_batch_read_total_lines}) exhausted"})
                         continue
                     try:
-                        start_line = max(1, int(it.get("start_line", 1)))
-                        req_end = int(it.get("end_line", start_line + 119))
-                        item_line_numbers = bool(it.get("line_numbers", default_line_numbers))
+                        start_line = max(1, _parse_int_opt(it.get("start_line"), 1))
+                        req_end = _parse_int_opt(it.get("end_line"), start_line + 119)
+                        item_line_numbers = _parse_bool_flag(it.get("line_numbers"), default_line_numbers)
                         cap_span = min(ctx.max_read_lines, remaining_lines)
                         end_line = max(start_line, min(start_line + cap_span - 1, req_end))
                         resolved, rel = resolve_workspace_path(ctx, raw_p, must_exist=True)
@@ -785,7 +797,7 @@ def build_rest_routes(ctx: GatewayContext) -> tuple[list[Route], dict[str, Any]]
             ):
                 return _error_json(ctx, 400, "Invalid path (must start with single '/' and contain no whitespace or scheme)")
 
-            timeout_sec = max(1, min(15, int(body.get("timeout_sec", 5))))
+            timeout_sec = max(1, min(15, _parse_int_opt(body.get("timeout_sec"), 5)))
             req_headers: dict[str, str] = {}
             raw_hdrs = body.get("headers")
             if isinstance(raw_hdrs, dict):
@@ -857,9 +869,9 @@ def build_rest_routes(ctx: GatewayContext) -> tuple[list[Route], dict[str, Any]]
         ip = _client_ip(ctx, request)
         try:
             body = await _read_json_body(request, max_bytes=ctx.max_request_body_bytes)
-            start_line = max(1, int(body.get("start_line", 1)))
-            end_line = max(start_line, min(start_line + ctx.max_read_lines - 1, int(body.get("end_line", start_line + 199))))
-            line_numbers = bool(body.get("line_numbers", False))
+            start_line = max(1, _parse_int_opt(body.get("start_line"), 1))
+            end_line = max(start_line, min(start_line + ctx.max_read_lines - 1, _parse_int_opt(body.get("end_line"), start_line + 199)))
+            line_numbers = _parse_bool_flag(body.get("line_numbers"), False)
             resolved, rel = resolve_workspace_path(ctx, str(body.get("path", "")), must_exist=True)
             if not resolved.is_file():
                 return _error_json(ctx, 400, "Not a file")
@@ -905,13 +917,6 @@ def build_rest_routes(ctx: GatewayContext) -> tuple[list[Route], dict[str, Any]]
             return _error_json(ctx, 404, str(e))
         except Exception as e:
             return _error_json(ctx, 400, str(e))
-
-    def _parse_bool_flag(raw: Any, default: bool = False) -> bool:
-        if raw is None:
-            return default
-        if isinstance(raw, bool):
-            return raw
-        return str(raw).strip().lower() in ("1", "true", "yes", "on")
 
     def _prevalidate_patch_verify(body: dict[str, Any]) -> tuple[dict[str, Any] | None, bool, bool, int]:
         raw_verify = body.get("verify")
@@ -1086,7 +1091,7 @@ def build_rest_routes(ctx: GatewayContext) -> tuple[list[Route], dict[str, Any]]
             resolved, rel = resolve_workspace_path(ctx, str(body.get("path", "")), for_write=True)
             if resolved.exists() and resolved.is_dir():
                 return _error_json(ctx, 400, "Cannot overwrite a directory")
-            if resolved.exists() and not bool(body.get("overwrite", False)):
+            if resolved.exists() and not _parse_bool_flag(body.get("overwrite"), False):
                 return _error_json(ctx, 409, "File already exists (pass overwrite:true)")
             out_bytes = content.encode("utf-8")
             if len(out_bytes) > ctx.max_file_write_bytes:
@@ -1174,7 +1179,7 @@ def build_rest_routes(ctx: GatewayContext) -> tuple[list[Route], dict[str, Any]]
             dst_raw = str(body.get("dst", "")).strip()
             if not src_raw or not dst_raw:
                 return _error_json(ctx, 400, "Both 'src' and 'dst' paths are required")
-            overwrite = bool(body.get("overwrite", False))
+            overwrite = _parse_bool_flag(body.get("overwrite"), False)
             src_res, src_rel, src_base_root, _ = resolve_workspace_path_with_root(
                 ctx, src_raw, for_write=True, must_exist=True, reject_links=True
             )
@@ -1258,8 +1263,8 @@ def build_rest_routes(ctx: GatewayContext) -> tuple[list[Route], dict[str, Any]]
             raw_path = str(body.get("path", "")).strip()
             if not raw_path:
                 return _error_json(ctx, 400, "'path' is required")
-            allow_empty_dir = bool(body.get("allow_empty_dir", False))
-            recursive = bool(body.get("recursive", False))
+            allow_empty_dir = _parse_bool_flag(body.get("allow_empty_dir"), False)
+            recursive = _parse_bool_flag(body.get("recursive"), False)
             resolved, rel, base_root, _ = resolve_workspace_path_with_root(
                 ctx, raw_path, for_write=True, must_exist=True, reject_links=True
             )
@@ -1358,7 +1363,7 @@ def build_rest_routes(ctx: GatewayContext) -> tuple[list[Route], dict[str, Any]]
                     },
                     status_code=400,
                 )
-            timeout_sec = max(1, min(ctx.max_sync_timeout, int(body.get("timeout_sec", 20))))
+            timeout_sec = max(1, min(ctx.max_sync_timeout, _parse_int_opt(body.get("timeout_sec"), 20)))
             cwd_resolved, rel_cwd, base_root, root_prefix = resolve_workspace_path_with_root(
                 ctx, str(body.get("cwd", ".")), must_exist=True, reject_links=True
             )
@@ -1498,7 +1503,7 @@ def build_rest_routes(ctx: GatewayContext) -> tuple[list[Route], dict[str, Any]]
                 w_err = _check_write_allowed(ctx, ip, "POST", "/v1/exec")
                 if w_err is not None:
                     return w_err
-            timeout_sec = max(1, min(ctx.max_sync_timeout, int(body.get("timeout_sec", 20))))
+            timeout_sec = max(1, min(ctx.max_sync_timeout, _parse_int_opt(body.get("timeout_sec"), 20)))
             cwd_resolved, _rel_cwd, base_root, root_prefix = resolve_workspace_path_with_root(
                 ctx, str(body.get("cwd", ".")), must_exist=True
             )

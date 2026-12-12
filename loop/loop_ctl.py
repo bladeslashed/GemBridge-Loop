@@ -38,6 +38,12 @@ def main() -> None:
     p_wake = sub.add_parser("wake", help="Clear sleep/lease on a loop immediately")
     p_wake.add_argument("loop_id", nargs="?")
 
+    p_prompt = sub.add_parser("set-prompt", help="Set or clear a per-loop continuation message")
+    p_prompt.add_argument("loop_id", nargs="?")
+    p_prompt_grp = p_prompt.add_mutually_exclusive_group(required=True)
+    p_prompt_grp.add_argument("--prompt", default=None, help="Custom continuation message for this loop")
+    p_prompt_grp.add_argument("--clear", action="store_true", help="Clear per-loop override and revert to global default")
+
     p_goal = sub.add_parser("start-goal", help="Start a goal-based loop")
     p_goal.add_argument("--title", default="")
     p_goal.add_argument("--goal", required=True)
@@ -46,6 +52,7 @@ def main() -> None:
     p_goal.add_argument("--verify", default="")
     p_goal.add_argument("--cwd", default="")
     p_goal.add_argument("--max-iterations", type=int, default=20)
+    p_goal.add_argument("--prompt", default="", help="Optional per-loop continuation message override")
 
     p_open = sub.add_parser("start-open", help="Start a goal-less loop that just keeps looping")
     p_open.add_argument("--title", default="Open Loop")
@@ -53,6 +60,7 @@ def main() -> None:
     p_open.add_argument("--verify", default="")
     p_open.add_argument("--cwd", default="")
     p_open.add_argument("--max-iterations", type=int, default=0, help="0 = unlimited")
+    p_open.add_argument("--prompt", default="", help="Optional per-loop continuation message override")
 
     args = parser.parse_args()
     store = LoopStore()
@@ -70,6 +78,11 @@ def main() -> None:
             res = store.sleep_loop(loop_id=args.loop_id, sleep_minutes=args.minutes, reason=args.reason)
         elif args.cmd == "wake":
             res = store.clear_sleep(loop_id=args.loop_id)
+        elif args.cmd == "set-prompt":
+            res = store.set_continue_prompt(
+                loop_id=args.loop_id,
+                continue_prompt="" if args.clear else (args.prompt or ""),
+            )
         elif args.cmd == "start-goal":
             res = store.start_loop(
                 mode="goal",
@@ -80,6 +93,7 @@ def main() -> None:
                 verify_cmd=args.verify,
                 cwd=args.cwd,
                 max_iterations=args.max_iterations,
+                continue_prompt=args.prompt,
             )
         elif args.cmd == "start-open":
             res = store.start_loop(
@@ -89,6 +103,7 @@ def main() -> None:
                 verify_cmd=args.verify,
                 cwd=args.cwd,
                 max_iterations=args.max_iterations,
+                continue_prompt=args.prompt,
             )
         else:
             sys.exit(1)

@@ -646,6 +646,8 @@ def parse_extra_mounts(
                 continue
         except OSError:
             continue
+        if is_os_protected_system_path(resolved):
+            continue
         if allow_broad_roots:
             if any(_paths_same_or_inside(resolved, fb) for fb in forbidden_dirs):
                 continue
@@ -793,12 +795,16 @@ def browse_local_directories(
         raise ValueError("path must be a string")
     if "\x00" in raw_path:
         raise ValueError("path must not contain NUL bytes")
+    try:
+        cap = 200 if isinstance(max_dirs, bool) else max(1, min(1000, int(max_dirs)))
+    except (TypeError, ValueError):
+        cap = 200
 
     cleaned = raw_path.strip()
     if not cleaned:
         if os.name == "nt":
             dirs = [{"name": d, "path": d} for d in _list_windows_drives()]
-            return {"current": "", "parent": "", "is_drives": True, "dirs": dirs[:max_dirs]}
+            return {"current": "", "parent": "", "is_drives": True, "dirs": dirs[:cap]}
         cleaned = "/"
     elif os.name == "nt" and len(cleaned) == 2 and cleaned[0].isalpha() and cleaned[1] == ":":
         cleaned = cleaned + "\\"
@@ -814,7 +820,6 @@ def browse_local_directories(
 
     parent = "" if resolved == resolved.parent else str(resolved.parent)
     denied_lower = {str(n).lower() for n in denied_names}
-    cap = max(1, min(1000, int(max_dirs)))
 
     entries: list[dict[str, str]] = []
     with os.scandir(resolved) as it:

@@ -584,7 +584,7 @@ class CheckpointStore:
                     )
                     continue
 
-                if before_txt == after_txt and (kind != "created" or not after_exists):
+                if before_txt == after_txt and kind != "created" and after_exists:
                     diffs.append({"path": eff_redact(disp), "kind": kind, "status": "unchanged", "diff": ""})
                     continue
 
@@ -892,11 +892,15 @@ class PersistentProcessManager:
         if ready_pattern:
             ready_re = _compile_safe_pattern(ready_pattern, "ready_pattern")
 
-        port_int = int(wait_port or 0)
+        if isinstance(wait_port, bool):
+            raise ValueError("wait_port must be an integer, not a boolean")
+        port_int = int(0 if wait_port is None else wait_port)
         if port_int != 0 and not (1024 <= port_int <= 65535):
             raise ValueError("wait_port must be 0 or between 1024 and 65535")
 
-        eff_wait = max(0.0, min(15.0, float(wait_timeout_sec or 0.0)))
+        if isinstance(wait_timeout_sec, bool):
+            raise ValueError("wait_timeout_sec must be a number, not a boolean")
+        eff_wait = max(0.0, min(15.0, float(0.0 if wait_timeout_sec is None else wait_timeout_sec)))
         if (ready_re is not None or port_int > 0) and eff_wait <= 0.0:
             eff_wait = 5.0
 
@@ -1006,9 +1010,15 @@ class PersistentProcessManager:
     ) -> dict[str, Any]:
         """Return incremental output starting at monotonic character offset `cursor`, with optional long-poll wait."""
         mp = self._get_proc(proc_id)
-        cur = max(0, int(cursor))
-        limit = max(1, min(64000, int(max_chars)))
-        eff_wait = max(0.0, min(25.0, float(wait_sec or 0.0)))
+        if isinstance(cursor, bool):
+            raise ValueError("cursor must be an integer, not a boolean")
+        if isinstance(max_chars, bool):
+            raise ValueError("max_chars must be an integer, not a boolean")
+        if isinstance(wait_sec, bool):
+            raise ValueError("wait_sec must be a number, not a boolean")
+        cur = max(0, int(0 if cursor is None else cursor))
+        limit = max(1, min(64000, int(16000 if max_chars is None else max_chars)))
+        eff_wait = max(0.0, min(25.0, float(0.0 if wait_sec is None else wait_sec)))
         wait_re = _compile_safe_pattern(wait_pattern, "wait_pattern") if wait_pattern else None
 
         if eff_wait > 0.0:

@@ -89,6 +89,7 @@ class BridgeHandler(BaseHTTPRequestHandler):
                     "max_iterations": st.get("max_iterations", item.get("max_iterations", 0)),
                     "sleep_until": st.get("sleep_until", ""),
                     "locked_until": st.get("locked_until", ""),
+                    "continue_prompt": st.get("continue_prompt", ""),
                     "created_at": st.get("created_at", item.get("created_at", "")),
                     "updated_at": st.get("updated_at", item.get("updated_at", "")),
                 }
@@ -157,8 +158,12 @@ class BridgeHandler(BaseHTTPRequestHandler):
                 st = self.store.get_status(loop_id=actual_loop_id, claim_lease_sec=0)
                 status = st.get("status", "IDLE")
             if status == "ACTIVE":
+                loop_prompt = str(st.get("continue_prompt") or "").strip()
+                global_prompt = str(body.get("prompt") or "").strip()
+                effective_template = loop_prompt or global_prompt
+                prompt_source = "loop" if loop_prompt else ("global" if global_prompt else "default")
                 prompt = format_continue_prompt(
-                    str(body.get("prompt") or ""),
+                    effective_template,
                     actual_loop_id,
                     targeted=bool(req_loop_id),
                 )
@@ -174,6 +179,8 @@ class BridgeHandler(BaseHTTPRequestHandler):
                         "iteration": st.get("iteration", 0),
                         "max_iterations": st.get("max_iterations", 0),
                         "prompt": prompt,
+                        "prompt_source": prompt_source,
+                        "continue_prompt": loop_prompt,
                     },
                 )
             else:
@@ -202,6 +209,14 @@ class BridgeHandler(BaseHTTPRequestHandler):
             reason = str(body.get("reason") or "Rate-limit / quota cooldown")
             res = self.store.sleep_loop(loop_id=req_loop_id, sleep_minutes=mins, reason=reason)
             self._send_json(200, res)
+            return
+
+        if route == "/prompt":
+            req_loop_id = str(body.get("loop_id") or "").strip() or None
+            raw_prompt = body.get("continue_prompt") if "continue_prompt" in body else body.get("prompt", "")
+            prompt_val = "" if raw_prompt is None else str(raw_prompt)
+            res = self.store.set_continue_prompt(loop_id=req_loop_id, continue_prompt=prompt_val)
+            self._send_json(200 if res.get("ok") else 404, res)
             return
 
         if route == "/stop":
